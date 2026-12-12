@@ -29,7 +29,7 @@
 
 // ---- Code-write modes ----
 // dual (default): RX view + RW alias, always writable. Chips before A15, and iOS 26+ (the debugger prepares the RX view).
-// flip (A15+ chips, TXM/SPTM, before iOS 26; TrollStore core): DolphiniOS's way on iOS. One plain mapping (rw == rx);
+// flip (A15+ chips, TXM/SPTM, before iOS 26; TrollStore, jailbreak and sideloaded builds): DolphiniOS's way on iOS. One plain mapping (rw == rx);
 //   every page is RX except while a thread writes it. There the RX + RW-alias dual map dies at the first call into the
 //   pool (iPhone 15 Pro Max, iOS 17.0, 2026-12-12): a page writable through one mapping and executable through another.
 //   A code write inside oaknut::JitWriteScope (oaknut_jit_write_begin/end) faults; flip_fault makes that page RW and
@@ -319,8 +319,8 @@ void mode_died(const char* m) {
 }
 const char* mode_name(int m) { return m == kWxFlip ? "flip" : m == kWxMapJit ? "mapjit" : "dual"; }
 
-// Pick the pool's code-write mode (see "Code-write modes" above). Automatic choice only in builds configured with
-// IOS_USER_MAPJIT_AUTO (the TrollStore / jailbreak core); elsewhere only PURPLISH_JIT_MODE turns flip / mapjit on.
+// Pick the pool's code-write mode (see "Code-write modes" above). Flip is automatic on TXM chips before iOS 26 in every
+// iOS build; MAP_JIT only in builds configured with IOS_USER_MAPJIT_AUTO (the TrollStore / jailbreak core).
 int pick_mode() {
     const char* e = getenv("PURPLISH_JIT_MODE");
     auto why = [](int r, const char* fmt, auto... a) { snprintf(g_mode_why, sizeof g_mode_why, fmt, a...); return r; };
@@ -352,9 +352,6 @@ int pick_mode() {
         return switch_ok ? why(kWxMapJit, "PURPLISH_JIT_MODE=mapjit (iOS %s, cpufamily %#x)", v, fam)
                          : why(kWxDual, "PURPLISH_JIT_MODE=mapjit, but no known per-thread JIT switch");
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-#ifndef PURPLISH_MAPJIT_AUTO
-    return why(kWxDual, "not a TrollStore build (iOS %s, cpufamily %#x)", v, fam);
-#endif
     if (atoi(v) >= 26) return why(kWxDual, "iOS %s: TXM debugger path", v);
     switch (fam) {   // chips before A15 have no TXM/SPTM: the dual map runs code there
     case CPUFAMILY_ARM_SWIFT: case CPUFAMILY_ARM_CYCLONE: case CPUFAMILY_ARM_TYPHOON: case CPUFAMILY_ARM_TWISTER:
@@ -363,8 +360,13 @@ int pick_mode() {
         return why(kWxDual, "iOS %s, cpufamily %#x: chip before TXM", v, fam);
     default: break;
     }
-    // TXM chip before iOS 26: flip (DolphiniOS's way), then MAP_JIT, then the dual map, skipping modes that died here.
+    // TXM chip before iOS 26: flip (DolphiniOS's way; needs only CS_DEBUGGED, so sideloaded builds with StikDebug
+    // too), then MAP_JIT (TrollStore / jailbreak core only: needs dynamic-codesigning), then the dual map, skipping
+    // modes that died here.
     if (!dead(kWxFlip)) return why(kWxFlip, "iOS %s, cpufamily %#x: TXM chip", v, fam);
+#ifndef PURPLISH_MAPJIT_AUTO
+    switch_ok = false;
+#endif
     if (!dead(kWxMapJit) && switch_ok) return why(kWxMapJit, "iOS %s, cpufamily %#x: TXM chip, flip died here before", v, fam);
     return why(kWxDual, "iOS %s, cpufamily %#x: TXM chip, flip and MAP_JIT died here before", v, fam);
 #else
