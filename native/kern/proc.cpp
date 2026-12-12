@@ -305,7 +305,23 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
                 while (q <= vars.size()) {
                     size_t f = vars.find(',', q);
                     std::string v = vars.substr(q, f == std::string::npos ? std::string::npos : f - q);
-                    if (!v.empty()) env2.push_back(v);
+                    // dyld keeps only the last DYLD_INSERT_LIBRARIES in envp, so a rule (appcompat.dylib) must join
+                    // a guest one (Substrate's launchd posix_spawn hook sets MobileSubstrate.dylib) instead of replacing it.
+                    static const std::string ins = "DYLD_INSERT_LIBRARIES=";
+                    bool merged = false;
+                    if (v.rfind(ins, 0) == 0) {
+                        for (auto& old : env2) {
+                            if (old.rfind(ins, 0) != 0) continue;
+                            std::string add = v.substr(ins.size());
+                            if (old.size() > ins.size() && (":" + old.substr(ins.size()) + ":").find(":" + add + ":") == std::string::npos)
+                                old += ":" + add;
+                            else if (old.size() == ins.size())
+                                old += add;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!v.empty() && !merged) env2.push_back(v);
                     if (f == std::string::npos) break;
                     q = f + 1;
                 }
