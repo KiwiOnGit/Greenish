@@ -133,6 +133,11 @@ std::vector<Route> routes(const std::vector<Ifc>& ifs) {
     r.push_back({0x7f000000, 0xff000000, 0x7f000001, false, lo, RTF_UP | RTF_STATIC, false});
     r.push_back({0x7f000001, 0xffffffff, 0x7f000001, false, lo, RTF_UP | RTF_HOST, true});
     if (en) r.push_back({en->addr & en->mask, en->mask, 0, true, en, RTF_UP | RTF_CLONING | RTF_STATIC, false});
+    // Link-local subnet on Wi-Fi (a device's netstat: "169.254 link#N UCS en0"). Apple's Reachability
+    // reachabilityForLocalWiFi asks SCNetworkReachability about 169.254.0.0 and calls it Wi-Fi only when the
+    // RTM_GET answer has no RTF_GATEWAY (IsDirect); with only the default route, YouTube thought it was on
+    // cellular and dropped its Wi-Fi-only streams ("No stream").
+    if (en) r.push_back({0xa9fe0000, 0xffff0000, 0, true, en, RTF_UP | RTF_CLONING | RTF_STATIC, false});
     return r;
 }
 
