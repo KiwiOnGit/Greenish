@@ -1,0 +1,23 @@
+{
+  "name": "purplish-embed",
+  "version": "0.1.0",
+  "description": "Embed Purplish (usermode iOS emulator) in an Electron / three.js app: launcher, WebSocket client, three.js screen + touch.",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./src/client.js",
+    "./client": "./src/client.js",
+    "./three": "./src/three.js",
+    "./launcher": "./src/launcher.js"
+  },
+  "peerDependencies": {
+    "three": ">=0.152.0"
+  },
+  "peerDependenciesMeta": {
+    "three": { "optional": true }
+  },
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "smoke": "node test/smoke.mjs"
+  }
+}

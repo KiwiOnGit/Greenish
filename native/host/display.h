@@ -60,6 +60,9 @@ public:
     virtual void quit() = 0;
     virtual uint64_t framesPresented() const = 0;
     virtual uint64_t framesShown() const = 0;  // frames that reached the window's layer (main thread)
+    // Copy of the latest frame (width*height words, as present() takes them). Any thread. False when this
+    // display keeps no copy (host apps); the embedding API (host/api.h) needs it.
+    virtual bool latestFrame(std::vector<uint32_t>& out) { return false; }
 };
 
 // Host apps (iPhone, Mac): CoreLocation -> gps::set_fix (host/location.mm).

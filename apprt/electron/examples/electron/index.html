@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' 'sha256-Rp4NtvFhtUlyUGswYCEFeiESyyD8qADw72zoxBJH92Y='; connect-src ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'">
+  <title>Purplish in three.js</title>
+  <style>html, body { margin: 0; height: 100%; background: #111; overflow: hidden; } #status { position: fixed; left: 12px; top: 10px; color: #aaa; font: 12px system-ui; }</style>
+  <!-- The import map is allowed by its hash in the CSP above: edit it, update the hash (the console prints the new one). -->
+  <script type="importmap">
+    { "imports": {
+        "three": "./node_modules/three/build/three.module.js",
+        "three/addons/": "./node_modules/three/examples/jsm/",
+        "purplish/": "../../src/" } }
+  </script>
+</head>
+<body>
+  <div id="status">booting…</div>
+  <script type="module" src="renderer.js"></script>
+</body>
+</html>

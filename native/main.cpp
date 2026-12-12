@@ -4,7 +4,8 @@
 //
 //   ios-user --root <dir> [--overlay <dir>] [--devicetree <DeviceTree.bin>] [--trace]
 //            [--headless] [--png-dir <dir>] [--png-every <s>] [--script <file>] [--seconds <s>]
-//            [--gl on|off] [--net on|off] [--on-reboot restart|exit|warm] <guest path> [args...]
+//            [--gl on|off] [--net on|off] [--on-reboot restart|exit|warm]
+//            [--api [host:]port] [--api-parent <pid>] <guest path> [args...]
 //
 // The guest runs on worker host threads; the host main thread runs the AppKit display loop
 // (host::Display), or, with --headless, only waits for the guest.
@@ -34,6 +35,7 @@
 #include "bio/mesa.h"
 #include "hid/hid.h"
 #include "host/display.h"
+#include "host/api.h"
 #include "host/spinner.h"
 #include "audio/audio.h"
 #include "audio/amc.h"
@@ -66,7 +68,9 @@ static void usage() {
             "usage: ios-user --root <dir> [--overlay <dir>] [--devicetree <file>] [--trace] [--env K=V]...\n"
             "                [--headless] [--png-dir <dir>] [--png-every <seconds>] [--script <file>]\n"
             "                [--seconds <n>] [--gl on|off] [--net on|off] [--on-reboot restart|exit|warm]\n"
-            "                [--profile <os>[:<device>]] [--list-profiles] <guest path> [args...]\n");
+            "                [--profile <os>[:<device>]] [--list-profiles]\n"
+            "                [--api [host:]port] [--api-parent <pid>] <guest path> [args...]\n"
+            "  --api: embedding WebSocket server on loopback (host/api.h; token from PURPLISH_API_TOKEN)\n");
     exit(2);
 }
 
@@ -390,6 +394,8 @@ int main(int argc, char** argv) {
 #endif
     std::string root, overlay, devicetree, png_dir, script_path, profile_spec;
     bool trace = false, headless = false;
+    std::string api_spec;   // --api [host:]port (host/api.h)
+    int api_parent = 0;     // --api-parent pid: quit when it exits
     double png_every = 1.0, seconds = 0;
     // --on-reboot: restart = re-exec the process (default), exit = end with code 3, warm = end every guest task and
     // boot a fresh launchd in this process (the host app: no exec on iOS, and the JIT pool must survive).
@@ -424,6 +430,8 @@ int main(int argc, char** argv) {
         else if (a == "--list-profiles") { profile::list(stdout); return 0; }
         else if (a == "--env" && i + 1 < argc) env.push_back(argv[++i]);
         else if (a == "--headless") headless = true;
+        else if (a == "--api" && i + 1 < argc) api_spec = argv[++i];
+        else if (a == "--api-parent" && i + 1 < argc) api_parent = atoi(argv[++i]);
         else if (a == "--png-dir" && i + 1 < argc) png_dir = argv[++i];
         else if (a == "--png-every" && i + 1 < argc) png_every = atof(argv[++i]);
         else if (a == "--script" && i + 1 < argc) script_path = argv[++i];
@@ -617,6 +625,9 @@ int main(int argc, char** argv) {
     };
     std::unique_ptr<host::Display> display = host::Display::create((int)pdev.screen_w, (int)pdev.screen_h, "ios-user: " + exe, dcb, headless);
     if (!display) { fprintf(stderr, "ios-user: cannot create the display window\n"); return 1; }
+    // --api: frames and input for an embedding app (Electron / three.js, apprt/electron). Hooks set below once
+    // finish() exists; the server starts there.
+    if (!api_spec.empty()) display = host::api::wrap(std::move(display), (int)pdev.screen_w, (int)pdev.screen_h);
     host::Display* disp = display.get();
     std::atomic<bool> first_frame{false};
     // Shutdown spinner (host/spinner.h): runs from the display server's clean exit (or reboot()) until the run ends
@@ -875,6 +886,7 @@ int main(int argc, char** argv) {
                 (unsigned long long)disp->framesShown(), live_tasks, live_threads, k.tasks.size(), k.all_threads.size());
         if (!png_dir.empty() && first_frame) disp->savePNG(png_dir + "/last.png");
         fflush(stderr);
+        host::api::exiting(code, why);
         if (ios_user_fatal_ui()) {
             // Host app: end every guest task (no CPU left burning), then hand over; the hook does not return.
             // try_lock: finish can be reached with Ipc::mu held (as the live count above assumes).
@@ -1005,10 +1017,28 @@ int main(int argc, char** argv) {
         if (_NSGetExecutablePath(self, &sz) != 0) strlcpy(self, argv[0], sizeof self);
         if (start_cwd[0]) chdir(start_cwd);
         setenv("IOSUSER_RESTARTED", "1", 1);   // the restarted boot ignores --script (no replayed input)
+        host::api::restarting();   // API clients reconnect to the same port
         execv(self, argv);
         fprintf(stderr, "ios-user: restart failed: %s\n", strerror(errno));
         finish(3, "iOS restart requested (exit 3)");
     };
+
+    // --api server (host/api.h): input goes through the same callbacks as the window (Touch ID Home included).
+    if (!api_spec.empty()) {
+        host::api::Config ac;
+        size_t colon = api_spec.rfind(':');
+        if (colon != std::string::npos) { ac.host = api_spec.substr(0, colon); ac.port = atoi(api_spec.c_str() + colon + 1); }
+        else ac.port = atoi(api_spec.c_str());
+        if (const char* t = getenv("PURPLISH_API_TOKEN")) ac.token = t;
+        ac.parentPid = api_parent;
+        ac.profile = profile::current().name();
+        ac.scale = pdev.display_scale ? (int)pdev.display_scale : (pdev.screen_w >= 640 ? 2 : 1);
+        host::api::Hooks hk;
+        hk.input = dcb;
+        hk.savePNG = [disp](const std::string& p) { return disp->savePNG(p); };
+        hk.quit = [&finish] { finish(0, "api quit"); };
+        if (!host::api::start(ac, std::move(hk))) finish(1, "api: cannot start");
+    }
 
     // Host-side restart (Erase iPhone while iOS runs): no guest shutdown, every task just ends. Warm mode only.
     if (reboot_mode == RebootMode::Warm) g_host_reboot = [&](int howto) { k.on_reboot(howto); };

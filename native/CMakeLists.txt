@@ -95,6 +95,7 @@ ios_user_target(ios-user
     gfx/register.cpp
     $<IF:$<STREQUAL:${CMAKE_SYSTEM_NAME},iOS>,host/display_ios.mm,$<IF:$<BOOL:${IOS_USER_HOST_APP}>,host/display_macapp.mm,host/display.mm>>
     host/perf.cpp
+    host/api.cpp
     hid/event.cpp
     hid/queue.cpp
     hid/hid.cpp

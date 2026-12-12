@@ -207,6 +207,12 @@ public:
         });
     }
 
+    bool latestFrame(std::vector<uint32_t>& out) override {
+        std::lock_guard<std::mutex> lk(mu);
+        out = frame;
+        return true;
+    }
+
     uint64_t framesPresented() const override { return frames; }
     uint64_t framesShown() const override { return shown; }
 };
