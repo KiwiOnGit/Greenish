@@ -216,17 +216,42 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
     // 60 Hz locked: iOS 6 backboardd/CoreAnimation assume a 60 Hz panel (period in the vsync message).
     // Experimental 120 Hz (cb.vsyncHz from PURPLISH_VSYNC_HZ, main.cpp; iOS 6 only): the guest panel and this
     // link move together. Set at each display (each iOS start), so the setting applies without relaunching the app.
+    // The link runs on its own user-interactive thread, not the main run loop: main-thread work (SwiftUI, the 3D
+    // view's SceneKit, touch handling) delayed or skipped ticks, and with them the guest's vsync. iPhone 16 Pro, Real
+    // Size with SceneKit at 120 Hz: 56 ticks/s, guest vsync jitter 43 ms. PURPLISH_VSYNC_MAIN=1: old main-thread link.
     if (!headless && (perf::on || g_hostVsync)) {
         const float hz = (float)d->cb.vsyncHz;
-        dispatch_async(dispatch_get_main_queue(), ^{
+        static CFRunLoopRef linkLoop = nullptr;
+        static std::once_flag once;
+        std::call_once(once, [] {
+            const char* vm = getenv("PURPLISH_VSYNC_MAIN");
+            if (vm && atoi(vm) != 0) { linkLoop = CFRunLoopGetMain(); return; }
+            __block dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+            NSThread* t = [[NSThread alloc] initWithBlock:^{
+                pthread_setname_np("purplish.vsync-link");
+                linkLoop = CFRunLoopGetCurrent();
+                // A source keeps the loop alive until the link is added.
+                CFRunLoopSourceContext ctx = {};
+                CFRunLoopSourceRef keep = CFRunLoopSourceCreate(nullptr, 0, &ctx);
+                CFRunLoopAddSource(linkLoop, keep, kCFRunLoopCommonModes);
+                dispatch_semaphore_signal(ready);
+                CFRunLoopRun();
+            }];
+            t.qualityOfService = NSQualityOfServiceUserInteractive;
+            [t start];
+            dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+        });
+        CFRunLoopRef loop = linkLoop;
+        CFRunLoopPerformBlock(loop, kCFRunLoopCommonModes, ^{
             static IUTicker* ticker = [IUTicker new];
             static CADisplayLink* l = nil;
             if (!l) {
                 l = [CADisplayLink displayLinkWithTarget:ticker selector:@selector(tick:)];
-                [l addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+                [l addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
             }
             l.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
         });
+        CFRunLoopWakeUp(loop);
     }
     // Device motion -> guest accelerometer + gyro HID services (iOS 6 profile). Raw CoreMotion samples at
     // 100 Hz, turned from the host's device frame into its window's frame: the guest screen is always drawn
