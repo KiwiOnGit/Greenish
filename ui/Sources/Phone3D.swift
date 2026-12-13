@@ -1040,6 +1040,7 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
     // PURPLISH_3D_STATS=1 (purplish.env): 3D frame pacing in run.log every 5 s.
     private static let stats = ProcessInfo.processInfo.environment["PURPLISH_3D_STATS"] == "1"
     private var stLast = 0.0, stStart = 0.0, stN = 0, stSlow = 0, stWorst = 0.0, stCPU = 0.0
+    var stUpdates = 0   // updateUIView calls (main thread; read racily for the stats line only)
     func renderer(_ renderer: SCNSceneRenderer, willRenderScene scene: SCNScene, atTime time: TimeInterval) {
         if Self.stats { stCPUStart = CACurrentMediaTime() }
     }
@@ -1054,8 +1055,9 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         } else { stStart = now }
         stLast = now
         if now - stStart >= 5, stN > 0 {
-            let line = String(format: "[3d] %.1f fps, %d/%d frames > 25 ms, worst %.1f ms, encode %.2f ms/frame\n",
-                              Double(stN) / (now - stStart), stSlow, stN, stWorst * 1000, stCPU * 1000 / Double(stN))
+            let line = String(format: "[3d] %.1f fps, %d/%d frames > 25 ms, worst %.1f ms, encode %.2f ms/frame, %d SwiftUI updates\n",
+                              Double(stN) / (now - stStart), stSlow, stN, stWorst * 1000, stCPU * 1000 / Double(stN), stUpdates)
+            stUpdates = 0
             FileHandle.standardError.write(line.data(using: .utf8)!)
             stStart = now; stN = 0; stSlow = 0; stWorst = 0; stCPU = 0
         }
@@ -1569,6 +1571,7 @@ struct Phone3DScene: UIViewRepresentable {
         return v
     }
     func updateUIView(_ v: SCNView, context: Context) {
+        context.coordinator.stUpdates += 1   // PURPLISH_3D_STATS: SwiftUI updates per 5 s
         update(context.coordinator, self); setActive(v, active); setRate(v, mode)
         v.isUserInteractionEnabled = active
     }
@@ -1606,8 +1609,8 @@ private func setActive(_ v: SCNView, _ on: Bool) {
 private func configure(_ v: Phone3DSCNView, _ c: Phone3DController) {
     v.ctl = c
     // Before the scene: iOS 16 sets up its render targets when the scene is set and ignored a later change (no AA).
-    // 2x on iOS 16 hosts (A11 and older class GPUs): the cheapest MSAA that still smooths the edges; 4x elsewhere.
-    if #available(iOS 17, macOS 14, *) { v.antialiasingMode = .multisampling4X } else { v.antialiasingMode = .multisampling2X }
+    // 2x MSAA: on high-DPI screens it smooths the edges about as well as 4x, at less GPU work (heat).
+    v.antialiasingMode = .multisampling2X
     // A/B switches (purplish.env): PURPLISH_3D_AA=0/2/4, PURPLISH_3D_SCALE=<pixels per point>.
     let env = ProcessInfo.processInfo.environment
     if let a = env["PURPLISH_3D_AA"] { v.antialiasingMode = a == "4" ? .multisampling4X : a == "2" ? .multisampling2X : .none }

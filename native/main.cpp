@@ -1302,6 +1302,11 @@ int main(int argc, char** argv) {
                     poolstat_glue(w.size() > 1 ? w[1].c_str() : "-");
                 } else if (w[0] == "mark") {   // IOSUSER_STATS: one cumulative [stats] line
                     if (stats::on) stats_line("mark", w.size() > 1 ? w[1] : "-", true);
+                } else if (w[0] == "taskinsns") {   // IOSUSER_STATS: cumulative guest insns per task (diff two for an idle window)
+                    std::lock_guard<std::mutex> g(k.ipc.mu);
+                    for (auto& tp : k.tasks)
+                        fprintf(stderr, "[taskinsns] %s %d %llu %s%s\n", w.size() > 1 ? w[1].c_str() : "-", tp->pid,
+                                (unsigned long long)tp->insns.load(), tp->exe.c_str(), tp->zombie ? " (zombie)" : "");
                 } else if (w[0] == "memscan") {   // IOSUSER_STATS: physical page census (slow, holds ipc.mu)
                     if (stats::on) {
                         stats_line("mark", (w.size() > 1 ? w[1] : std::string("-")) + "-memscan", true);
