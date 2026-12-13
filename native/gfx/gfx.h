@@ -104,6 +104,11 @@ struct Config {
 };
 
 // State shared by every display client in the process (all tasks): the surface table, the screen.
+// Guest panel rate now (Hz). Starts at Config::vsyncHz; the experimental 120 Hz mode drops it to 60 while an
+// installed app is in front (main.cpp). The vsync loop and the iPhone display link follow it. One per process.
+void set_vsync_hz(double hz);
+double vsync_hz();
+
 class Gfx {
 public:
     explicit Gfx(Config cfg);

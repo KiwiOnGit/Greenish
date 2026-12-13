@@ -1121,9 +1121,36 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             frame(hid::Phase::Ended, steps);
         };
+        // Experimental 120 Hz, system UI only (PURPLISH_VSYNC_SYSTEM_ONLY, default 1): 60 Hz while an installed
+        // app (/var/mobile/Applications) is in front, i.e. running, not pid_suspended and not PRIO_DARWIN_BG (what
+        // backboardd sets on an app it sends to the background). 0 = 120 always. Test switch:
+        // PURPLISH_VSYNC_APP_MATCH=<text> also counts executables whose path holds it (e.g. MobileNotes.app).
+        const int vsync_sysonly = [] { const char* e = getenv("PURPLISH_VSYNC_SYSTEM_ONLY"); return e ? atoi(e) : 1; }();
+        const char* vsync_match = getenv("PURPLISH_VSYNC_APP_MATCH");
+        unsigned vsyncTick = 0;
+        std::string vsyncFront;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             double t = since_start();
+            if (vsync_hz > 60 && vsync_sysonly && ++vsyncTick % 12 == 0) {   // every ~0.25 s
+                std::string front;
+                {
+                    std::lock_guard<std::mutex> g(k.ipc.mu);
+                    for (auto& tp : k.tasks) {
+                        if (tp->zombie || tp->exiting || tp->pid_suspended || tp->darwin_bg) continue;
+                        const std::string& e = tp->exe;
+                        bool app = e.find("/var/mobile/Applications/") != std::string::npos;
+                        if (!app && vsync_match && *vsync_match) app = e.find(vsync_match) != std::string::npos;
+                        if (app) { front = e; break; }
+                    }
+                }
+                if (front != vsyncFront) {
+                    vsyncFront = front;
+                    gfx::set_vsync_hz(front.empty() ? vsync_hz : 60);
+                    if (front.empty()) fprintf(stderr, "[vsync] %.0f Hz: system UI\n", vsync_hz);
+                    else fprintf(stderr, "[vsync] 60 Hz: app in front: %s\n", front.c_str());
+                }
+            }
             if (motion_sensors() && ++intervalTick % 25 == 1) {   // guest ReportInterval -> hid (0.5 s poll)
                 std::lock_guard<std::mutex> g(k.ipc.mu);
                 std::vector<kern::iokit::Entry*> st{k.registry->root()};

@@ -34,6 +34,7 @@ namespace host { class DisplayImpl; }
 - (void)tick:(CADisplayLink*)l;
 @end
 extern "C" void purplish_host_vsync(uint64_t ts_ns);   // gfx/clcd.cpp
+extern "C" double purplish_vsync_hz();                  // gfx/clcd.cpp: guest panel rate now
 static bool g_hostVsync = false;
 
 static IUScreenView* g_view = nil;
@@ -366,6 +367,9 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
 
 @implementation IUTicker
 - (void)tick:(CADisplayLink*)l {
+    // Experimental 120 Hz: the guest rate drops to 60 while an installed app is in front (main.cpp); follow it.
+    if (float hz = (float)purplish_vsync_hz(); hz >= 30 && hz != l.preferredFrameRateRange.preferred)
+        l.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
     if (g_hostVsync) {   // vsync time on the steady clock: now minus how late this callback runs
         uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         double late = CACurrentMediaTime() - l.timestamp;

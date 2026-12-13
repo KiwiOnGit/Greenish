@@ -36,6 +36,7 @@ static std::atomic<Gfx*> g_current{nullptr};   // for y420_shadow (one display p
 
 Gfx::Gfx(Config c) : cfg(std::move(c)), screen(cfg.width * cfg.height, 0xff000000u) {
     g_current = this;
+    set_vsync_hz(cfg.vsyncHz);
     // The framebuffer's default layer surface (GetLayerDefaultSurface returns id 1). Backing is
     // allocated lazily in the first task that looks it up.
     auto s = std::make_shared<Surface>();

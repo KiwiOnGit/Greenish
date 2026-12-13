@@ -1,4 +1,5 @@
 // AppleCLCD user client (IOMobileFramebuffer.framework). CONTRACTS.md has the table and the swap block.
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -170,7 +171,8 @@ struct ClcdClient : UserClient {
     static void vsyncLoop(std::shared_ptr<VState> v, std::shared_ptr<Gfx> g) {
         kern::qos::host_thread_ui("vsync");   // R5b: host-only thread, raised from the start when PURPLISH_QOS_RAISE is on
         using clk = std::chrono::steady_clock;
-        auto period = std::chrono::nanoseconds((int64_t)(1e9 / g->cfg.vsyncHz));
+        double hz = vsync_hz();
+        auto period = std::chrono::nanoseconds((int64_t)(1e9 / hz));
         const bool ext = hostVsyncOn(), stamp = vsyncStampOn();
         if (ext) registerTicks(v);
         // Timer ticks on one process-wide grid (stamp mode), so every client sees the same tick times.
@@ -184,6 +186,11 @@ struct ClcdClient : UserClient {
         std::unique_lock<std::mutex> lk(v->mu);
         uint64_t seen = v->tickSeq;
         while (!v->stop) {
+            if (double h = vsync_hz(); h != hz) {   // rate changed (experimental 120 Hz): new period from now
+                hz = h;
+                period = std::chrono::nanoseconds((int64_t)(1e9 / hz));
+                next = clk::now() + period;
+            }
             if (!(v->cb && v->notifyPortSet)) {
                 v->cv.wait(lk);
                 next = first_tick();
@@ -220,7 +227,7 @@ struct ClcdClient : UserClient {
             }
             if (perf::on) perf::vsync_stamp(v.get(), who, (uint64_t)((double)ts * 1e9 / (double)tps), late);
             uint8_t body[124];
-            size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
+            size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / hz));
             if (send) send(0, 53 /* kOSNotificationMessageID */, body, bn);
             lk.lock();
         }
@@ -331,10 +338,16 @@ std::unique_ptr<UserClient> makeClcdClient(std::shared_ptr<Gfx> g) {
     return std::make_unique<ClcdClient>(std::move(g));
 }
 
+static std::atomic<double> g_vsyncHz{60.0};
+void set_vsync_hz(double hz) { g_vsyncHz.store(hz, std::memory_order_relaxed); }
+double vsync_hz() { return g_vsyncHz.load(std::memory_order_relaxed); }
+
 }  // namespace gfx
 
 #ifndef IOS_USER_COOPERATIVE
 // Host display-link tick (iOS app, main thread). ts_ns = the vsync time on the steady clock. A no-op unless
 // a vsync loop has registered (PURPLISH_HOSTVSYNC unset or 1).
 extern "C" void purplish_host_vsync(uint64_t ts_ns) { gfx::ClcdClient::hostTick(ts_ns); }
+// Host display link (host/display_ios.mm): the rate to run at now.
+extern "C" double purplish_vsync_hz() { return gfx::vsync_hz(); }
 #endif

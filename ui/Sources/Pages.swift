@@ -661,6 +661,14 @@ struct GraphicsPage: View {
             }
             Section {
                 Toggle("120 Hz", isOn: $m.hz120)
+                if m.hz120 {
+                    Toggle(isOn: $m.hz120SystemOnly) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("System UI Only")
+                            Text("App Store apps run at 60 Hz").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             } header: {
                 Text("Experimental")
             } footer: {
