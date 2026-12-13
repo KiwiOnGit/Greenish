@@ -96,7 +96,7 @@ struct Stage3DView: View {
                         CornerMenu(open: $menuOpen)
                         // Short host (iPhone SE): Real Size runs the top edge, and its Sleep/Wake button, off the screen.
                         if mode == .real && PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit).trim > 0 {
-                            HoldGlassButton(symbol: "power", width: 46, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
+                            HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
                         }
                     }
                         .padding(.trailing, column ? 0 : 22)

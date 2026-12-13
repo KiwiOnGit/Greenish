@@ -12,6 +12,7 @@ struct StartNav: View {
             SettingsPage()
                 .navigationDestination(for: Route.self) { r in
                     switch r {
+                    case .interface: InterfacePage()
                     case .graphics: GraphicsPage()
                     case .jit: JITPage()
                     case .storage: StoragePage()
@@ -42,25 +43,10 @@ struct SettingsPage: View {
 
             DeviceOptionsSection()
 
-            if Phone3DController.available {
-                Section {
-                    Picker("Start In", selection: $m.startView) {
-                        ForEach([DisplayMode.fit, .real, .adaptive], id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                } header: {
-                    Text("Start In")
-                } footer: {
-                    Text(m.startView == .fit
-                         ? "iOS opens on the whole 3D \(m.device.kind), at its real size if it fits on \(PlatformInfo.hostName), else scaled down to fit. Switch views any time from the menu."
-                         : m.startView == .real
-                         ? "iOS opens on the 3D \(m.device.kind) at its real size. Switch views any time from the menu."
-                         : "iOS opens with its screen filling the width, without the 3D \(m.device.kind). Switch views any time from the menu.")
-                }
-            }
-
             Section {
+                if InterfacePage.shown {
+                    NavigationLink(value: Route.interface) { Label("Interface", systemImage: "rectangle.3.group") }
+                }
                 NavigationLink(value: Route.graphics) { Label("Graphics", systemImage: "cube") }
                 #if os(iOS)
                 NavigationLink(value: Route.jit) { Label("JIT", systemImage: "bolt") }
@@ -612,6 +598,36 @@ struct StorageVersionPage: View {
 }
 
 // MARK: Graphics
+
+struct InterfacePage: View {
+    @EnvironmentObject var m: EmuModel
+    /// Start In needs the 3D model; Hide Buttons is iPhone/iPad only. Mac without the model: nothing to show.
+    static var shown: Bool { Phone3DController.available || !PlatformInfo.isMac }
+    var body: some View {
+        Form {
+            if Phone3DController.available {
+                Section {
+                    Picker("Start In", selection: $m.startView) {
+                        ForEach([DisplayMode.fit, .real, .adaptive], id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                } header: {
+                    Text("Start In")
+                }
+            }
+
+            if !PlatformInfo.isMac {
+                Section("Adaptive") {
+                    Toggle("Hide Buttons", isOn: Binding(get: { m.hideButtons },
+                                                         set: { v in withAnimation(.easeInOut(duration: 0.3)) { m.hideButtons = v } }))
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Interface")
+    }
+}
 
 struct GraphicsPage: View {
     @EnvironmentObject var m: EmuModel

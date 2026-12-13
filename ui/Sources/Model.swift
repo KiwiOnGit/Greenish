@@ -4,7 +4,7 @@ import Metal
 import os
 #endif
 
-enum Route: Hashable { case graphics, jit, storage }
+enum Route: Hashable { case interface, graphics, jit, storage }
 
 /// How the running phone is shown. fit (default): real size when the whole body fits, else scaled down to fit, centred;
 /// real: the 3D model at real size, resting at the bottom (as the drawn phone was), bezels trimmed on a short host;
@@ -14,6 +14,11 @@ enum DisplayMode: String, CaseIterable {
     var title: String { ["Best Fit", "Real Size", "Free", "Adaptive"][Self.allCases.firstIndex(of: self)!] }
     var symbol: String { ["arrow.down.right.and.arrow.up.left", "iphone", "rotate.3d", "arrow.up.left.and.arrow.down.right"][Self.allCases.firstIndex(of: self)!] }
 }
+
+/// Where the volume and Sleep/Wake buttons go. Adaptive on an iPhone or iPad: beside the Home button, or hidden
+/// (Settings > Interface > Hide Buttons). top: a bar above the screen, kept only where it costs no screen height
+/// (Mac window, side-column host) and for the corner menu alone in the 3D views.
+enum ButtonPlace { case top, home, hidden }
 
 /// A device the startup picker shows (as its 3D model). The host boots the selected one (its --profile), each with
 /// its own iOS package (App Support/.../ios6-ipsw[-<board>]).
@@ -240,6 +245,9 @@ final class EmuModel: ObservableObject {
     @Published var perfLog: Bool { didSet { setEnv("PURPLISH_PERF", perfLog ? "1" : nil) } }
     /// Settings > Graphics > Show FPS (debug, off by default): GL and screen frame rates over the phone. Saved in
     /// UserDefaults, applies at once.
+    @Published var hideButtons: Bool = UserDefaults.standard.bool(forKey: "hideButtons") {
+        didSet { UserDefaults.standard.set(hideButtons, forKey: "hideButtons") }
+    }
     @Published var showFPS: Bool = UserDefaults.standard.bool(forKey: "showFPS") {
         didSet { UserDefaults.standard.set(showFPS, forKey: "showFPS"); fps = nil; fpsLast = nil }
     }

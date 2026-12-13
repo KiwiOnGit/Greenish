@@ -162,7 +162,9 @@ struct PhoneView: View {
             let ins = g.safeAreaInsets
             let W = g.size.width + ins.leading + ins.trailing
             let H = g.size.height + ins.top + ins.bottom
-            let L = m.adaptive ? adaptiveLayout(W: W, H: H, ins: ins) : PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit)
+            let column = PhoneView.sideColumn(ins)
+            let place = PhoneView.place(m, column: column)
+            let L = m.adaptive ? adaptiveLayout(W: W, H: H, ins: ins, bar: place == .top) : PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit)
             let cx = ins.leading + g.size.width / 2   // the safe area's middle: closed iPhone Duo, left of its sensor column
             ZStack(alignment: .topLeading) {
                 Color.black
@@ -183,9 +185,14 @@ struct PhoneView: View {
                 }
                 .frame(width: L.sw, height: L.sh)
                 .position(x: cx, y: L.sy)
-                HomeButton(size: L.home) { down, bare in m.backend.button(bare ? .homePress : .home, down: down) }
+                if place != .top {
+                    homeRow(place: place, home: L.home)
+                        .frame(width: g.size.width, height: max(L.home, 44))
+                        .position(x: cx, y: L.hy)
+                }
+                HomeButton(size: L.home, animated: m.adaptive) { down, bare in m.backend.button(bare ? .homePress : .home, down: down) }
                     .position(x: cx, y: L.hy)
-                let column = PhoneView.sideColumn(ins)
+                if place == .top {
                 (column ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
                     if m.adaptive && !column {
                         // no drawn side buttons in adaptive mode: volume on the left, Sleep/Wake on the right
@@ -195,7 +202,7 @@ struct PhoneView: View {
                     if !column { Spacer(minLength: 0) }
                     CornerMenu(open: $menuOpen)
                     if m.adaptive {
-                        HoldGlassButton(symbol: "power", width: 46, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
+                        HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
                     }
                     if m.adaptive && column {
                         HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { m.backend.button(.volUp, down: $0) }
@@ -206,12 +213,78 @@ struct PhoneView: View {
                 .padding(.top, column ? PhoneView.columnTop : PhoneView.barTop(ins, adaptive: m.adaptive))
                 .frame(width: column ? ins.trailing : W, height: H, alignment: .top)
                 .position(x: column ? W - ins.trailing / 2 : W / 2, y: H / 2)
+                }
             }
             .frame(width: W, height: H)
             .ignoresSafeArea()
+            .animation(.easeInOut(duration: 0.3), value: place)
         }
         .background(Color.black.ignoresSafeArea())
         .phoneScreenChrome()
+    }
+
+    /// Settings > Buttons, where it applies: Adaptive on an iPhone or iPad. The Mac window and a side-column host keep
+    /// the buttons where they are (they cost no screen height there).
+    static func place(_ m: EmuModel, column: Bool) -> ButtonPlace {
+        m.adaptive && !column && !PlatformInfo.isMac ? (m.hideButtons ? .hidden : .home) : .top
+    }
+
+    /// Beside Home / Hidden: the row the Home button sits in. Volume on the left, menu and Sleep/Wake on the right.
+    /// Hidden: only the menu shows; a tap or swipe up on the empty strip shows the keys until 4 s after the last press.
+    @ViewBuilder private func homeRow(place: ButtonPlace, home: CGFloat) -> some View {
+        let keys = place == .home || revealed
+        HStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if keys {
+                    HoldGlassButton(symbol: "minus", width: 22, label: "Volume Down") { press(.volDown, $0) }
+                    HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { press(.volUp, $0) }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Color.clear.frame(width: home + 24, height: 1)   // the Home button
+            HStack(spacing: 10) {
+                if keys {
+                    HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { press(.power, $0) }
+                }
+                CornerMenu(open: $menuOpen, keys: place == .hidden)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .padding(.horizontal, 22)
+        .transition(.opacity)
+        .background {
+            if place == .hidden {
+                Color.black.opacity(0.001)   // the strip takes the reveal touches
+                    .contentShape(Rectangle())
+                    .onTapGesture { revealed ? hideKeys() : showKeys() }
+                    .gesture(DragGesture(minimumDistance: 12).onEnded { v in
+                        if v.translation.height < -12 { showKeys() } else if v.translation.height > 12 { hideKeys() }
+                    })
+                    .accessibilityHidden(true)   // VoiceOver: the keys are in the menu
+            }
+        }
+        .onChange(of: place) { _ in hideKeys() }
+    }
+
+    @State private var revealed = false
+    @State private var hideTask: Task<Void, Never>?
+
+    private func press(_ key: HWButton, _ down: Bool) {
+        m.backend.button(key, down: down)
+        guard m.hideButtons else { return }
+        if down { hideTask?.cancel() } else { showKeys() }   // never hide mid-hold; count 4 s from release
+    }
+    private func showKeys() {
+        withAnimation(.easeOut(duration: 0.2)) { revealed = true }
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if !Task.isCancelled { hideKeys() }
+        }
+    }
+    private func hideKeys() {
+        hideTask?.cancel(); hideTask = nil
+        if revealed { withAnimation(.easeIn(duration: 0.2)) { revealed = false } }
     }
 
     /// Top of the top-bar buttons. Real Size: the corner menu alone, at the right, beside the notch. Adaptive: the
@@ -227,11 +300,11 @@ struct PhoneView: View {
 
     /// Adaptive: the iOS screen (device aspect) takes the full width, the Home button centred below it. No drawn body
     /// or side buttons (top bar: volume and Sleep/Wake buttons). Short host: the screen shrinks to fit.
-    private func adaptiveLayout(W: CGFloat, H: CGFloat, ins: EdgeInsets) -> Layout {
+    private func adaptiveLayout(W: CGFloat, H: CGFloat, ins: EdgeInsets, bar: Bool) -> Layout {
         // Bottom-aligned: Home button just above the host's home indicator, screen just above it with a small gap.
         // below the top bar (volume, menu, Sleep/Wake: glass buttons ~36 pt tall), so it never covers the status bar
-        // (side column host: the buttons are beside the screen, not above it)
-        let topGap = PlatformInfo.isMac ? 46 : PhoneView.sideColumn(ins) ? max(ins.top, 8) + 8 : PhoneView.barTop(ins, adaptive: true) + 44
+        // (side column host: the buttons are beside the screen, not above it; no top bar: they sit beside Home)
+        let topGap = PlatformInfo.isMac ? 46 : PhoneView.sideColumn(ins) || !bar ? max(ins.top, 8) + 8 : PhoneView.barTop(ins, adaptive: true) + 44
         // iPhone: the indicator is ~13 pt tall from the edge. iPad: the inset (20 pt) is the indicator itself.
         let bottomGap = PlatformInfo.isMac ? 10 : PlatformInfo.isPad ? max(ins.bottom, 8) + 2 : ins.bottom > 0 ? max(ins.bottom - 12, 8) : 8
         let gap: CGFloat = 12
@@ -575,7 +648,13 @@ struct HoldGlassButton: View {
 struct CornerMenu: View {
     @EnvironmentObject var m: EmuModel
     @Binding var open: Bool          // kept for callers; the system menu tracks its own state
+    var keys = false                 // Buttons: Hidden: Sleep/Wake and volume as menu items (a tap, no hold)
     @State private var picking = false
+
+    private func tap(_ b: HWButton) {
+        m.backend.button(b, down: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { m.backend.button(b, down: false) }
+    }
 
     private var displayMode: Binding<DisplayMode> {
         Binding(get: { m.displayMode }, set: { v in withAnimation(.easeInOut(duration: 0.35)) { m.displayMode = v } })
@@ -583,29 +662,36 @@ struct CornerMenu: View {
 
     var body: some View {
         Menu {
-            Button { picking = true } label: {
-                Label(m.installBusy ? "Installing App…" : "Install App…", systemImage: "square.and.arrow.down")
-            }
-            .disabled(!m.canInstall)
-            // Free and Real Size need the 3D model.
+            // Screen modes. Free and Real Size need the 3D model.
             Picker("Display", selection: displayMode) {
                 ForEach(DisplayMode.allCases.filter { $0 == .adaptive || Phone3DController.available }, id: \.self) { mode in
                     Label(mode.title, systemImage: mode.symbol).tag(mode)
                 }
             }
             .pickerStyle(.inline)
+            // Hardware keys: Buttons Hidden (Adaptive) has no others; the 3D model has no ring/silent switch to flip.
             Section {
+                if keys {
+                    Button { tap(.power) } label: { Label("Sleep/Wake", systemImage: "power.circle") }
+                    Button { tap(.volUp) } label: { Label("Volume Up", systemImage: "speaker.plus") }
+                    Button { tap(.volDown) } label: { Label("Volume Down", systemImage: "speaker.minus") }
+                }
                 if Phone3DController.available && !m.adaptive {
-                    // the 3D model has no ring/silent switch to flip
                     Button { m.toggleRinger() } label: {
                         Label(m.silent ? "Ring" : "Silent", systemImage: m.silent ? "bell" : "bell.slash")
                     }
                 }
             }
-            Button {
-                m.tab = .settings; m.path = []
-                m.showSettings = true
-            } label: { Label("Settings", systemImage: "gearshape") }
+            Section {
+                Button { picking = true } label: {
+                    Label(m.installBusy ? "Installing App…" : "Install App…", systemImage: "square.and.arrow.down")
+                }
+                .disabled(!m.canInstall)
+                Button {
+                    m.tab = .settings; m.path = []
+                    m.showSettings = true
+                } label: { Label("Settings", systemImage: "gearshape") }
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .semibold))
@@ -613,6 +699,7 @@ struct CornerMenu: View {
         }
         .menuStyle(.button)
         .menuIndicator(.hidden)
+        .menuOrder(.fixed)   // same order when it opens upward (beside Home) as from the top bar
         .circleAction()
         .tint(.white)
         .environment(\.colorScheme, .dark)
