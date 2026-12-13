@@ -486,9 +486,13 @@ private struct FrontCamera: View {
 /// rounded-square glyph. Real down/up, so double-click (multitasking) and hold work as on the device.
 struct HomeButton: View {
     let size: CGFloat
+    var animated = false   // Adaptive: shrinks and darkens while pressed (the drawn phone's button stays still)
     let press: (_ down: Bool, _ bare: Bool) -> Void   // bare: a press with no finger on Touch ID (⌥-click on the Mac)
     @GestureState private var down = false   // resets on cancel too, so the guest never sees a stuck button
     @State private var bare = false
+    // animated: the pressed look. In fast (80 ms), held at least 120 ms so a quick tap still shows it, springs back.
+    @State private var pressed = false
+    @State private var downAt = Date()
 
     var body: some View {
         ZStack {
@@ -505,12 +509,24 @@ struct HomeButton: View {
             RoundedRectangle(cornerRadius: size * 0.085, style: .continuous)
                 .stroke(Color(hex: 0x8e8e8e), lineWidth: max(1.5, size * 0.036))
                 .frame(width: size * 0.355, height: size * 0.355)
-            if down { Circle().fill(Color.black.opacity(0.3)) }
+            Circle().fill(Color.black.opacity(animated ? (pressed ? 0.4 : 0) : (down ? 0.3 : 0)))
         }
         .frame(width: size, height: size)
+        .scaleEffect(animated && pressed ? 0.9 : 1)
         .contentShape(Circle())
         .gesture(DragGesture(minimumDistance: 0).updating($down) { _, s, _ in s = true })
         .onChange(of: down) { d in
+            if animated {
+                if d {
+                    downAt = Date()
+                    withAnimation(.easeOut(duration: 0.08)) { pressed = true }
+                } else {
+                    let wait = max(0, 0.12 - Date().timeIntervalSince(downAt))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.55)) { pressed = false }
+                    }
+                }
+            }
             if d {
                 Haptic.light()
 #if os(macOS)
