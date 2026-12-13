@@ -513,7 +513,11 @@ void Vfs::remove_opaque(const std::string& n) const {
     if (opq.erase(n)) { wh_log('-', 'O', n); wh_any = !wh.empty() || !opq.empty(); }
 }
 
+// xnu namei(): an empty pathname is ENOENT, never the cwd. "" as the host path gets that from every host call.
+// apt 0.7 stat()s "" for a Release.gpg it never had: success there sent If-Modified-Since: now, a 304, and a
+// signature check on a file that was never fetched ("Unknown error executing gpgv").
 std::string Vfs::resolve(const std::string& g, const std::string& cwd, bool follow_last, std::string* canon) const {
+    if (g.empty()) { if (canon) canon->clear(); return ""; }
     std::string n = canonical(g, cwd, follow_last);
     if (canon) *canon = n;
     n = vfs_host_name(n);
@@ -532,6 +536,7 @@ std::string Vfs::resolve(const std::string& g, const std::string& cwd, bool foll
 }
 
 std::string Vfs::resolve_write(const std::string& g, const std::string& cwd, bool follow_last) const {
+    if (g.empty()) return "";   // ENOENT, as resolve()
     std::string n = vfs_host_name(canonical(g, cwd, follow_last));
     if (host_dev(n)) return host_dev_path(n);
     if (disk_dev(n) && !overlay.empty()) return overlay + n;

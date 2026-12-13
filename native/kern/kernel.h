@@ -125,7 +125,7 @@ public:
     // Host fd of a guest fd in the current task (-1 if none).
     int hfd(uint32_t gfd) { return task().fds.host((int)gfd); }
     int new_fd(int hostfd, bool cloexec = false, bool kq = false);   // install, returns guest fd
-    std::string gpath(uint32_t a) { return vfs.normalize(str(a), task().cwd); }
+    std::string gpath(uint32_t a) { std::string s = str(a); return s.empty() ? s : vfs.normalize(s, task().cwd); }   // "": ENOENT (Vfs::resolve)
     std::string hpath(uint32_t a, bool follow = true) { return vfs.resolve(str(a), task().cwd, follow); }
     std::string hpath_w(uint32_t a, bool follow = true) { return vfs.resolve_write(str(a), task().cwd, follow); }
     // Creates a guest thread. If `start` is set, a host thread is spawned that builds the Jit,

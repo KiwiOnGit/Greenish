@@ -255,26 +255,10 @@ bool overlay_jailbroken(const std::string& overlay) {
     return lstat((overlay + "/Applications/Cydia.app/Info.plist").c_str(), &st) == 0;
 }
 
-JailbreakResult install_bootstrap(const JailbreakOptions& o) {
-    JailbreakResult R;
-    auto fail = [&](const std::string& e) { R.error = e; return R; };
-    Layers L{o.rootfs, o.overlay};
-    struct stat st;
-    if (stat((o.rootfs + "/sbin/launchd").c_str(), &st) != 0) return fail("no rootfs at " + o.rootfs);
-    if (stat(o.overlay.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return fail("no overlay at " + o.overlay);
-
-    // gunzip into memory (the bootstrap is ~25 MB unpacked).
-    gzFile gz = gzopen(o.tarball.c_str(), "rb");
-    if (!gz) return fail("cannot open " + o.tarball);
-    std::vector<uint8_t> tar;
+// Unpack one tar into the overlay. replace: a later package over the bootstrap (symlinks replace files).
+static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, const JailbreakOptions& o, JailbreakResult& R,
+                              bool replace, const std::function<void(uint64_t, uint64_t)>& progress) {
     std::vector<uint8_t> buf(1 << 20);
-    int n;
-    while ((n = gzread(gz, buf.data(), (unsigned)buf.size())) > 0) tar.insert(tar.end(), buf.begin(), buf.begin() + n);
-    int zerr = 0;
-    const char* zmsg = gzerror(gz, &zerr);
-    gzclose(gz);
-    if (n < 0 || (zerr != Z_OK && zerr != Z_STREAM_END)) return fail(std::string("gunzip: ") + (zmsg ? zmsg : "error"));
-
     std::string longname, longlink;
     size_t off = 0;
     while (off + 512 <= tar.size()) {
@@ -283,9 +267,9 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
         uint64_t size = octal(h + 124, 12);
         char type = h[156];
         size_t data = off + 512;
-        if (data + size > tar.size()) return fail("tar: truncated");
+        if (data + size > tar.size()) return "tar: truncated";
         off = data + ((size + 511) & ~(uint64_t)511);
-        if (o.progress) o.progress(off, tar.size());
+        if (progress) progress(off, tar.size());
         std::string name = longname.empty() ? std::string(h, strnlen(h, 100)) : longname;
         std::string link = longlink.empty() ? std::string(h + 157, strnlen(h + 157, 100)) : longlink;
         if (longname.empty() && !memcmp(h + 257, "ustar", 5) && h[345]) name = std::string(h + 345, strnlen(h + 345, 155)) + "/" + name;
@@ -317,6 +301,9 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
         if (!clean_name(name, &rel)) { R.skipped++; continue; }
         if (rel.empty()) continue;
         if (rel == "/dev" || rel.rfind("/dev/", 0) == 0) { R.skipped++; continue; }   // devfs is the emulator's
+        // Patcyh needs firmware >= 8.3: on iOS 6 Cydia's first run asks to remove it. Legacy-iOS-Kit drops it below
+        // 8.3 too (its files, its dpkg/info, its status entry: below).
+        if (rel.find("patcyh") != std::string::npos) { R.skipped++; continue; }
         size_t slash = rel.rfind('/');
         std::string parent, base = rel.substr(slash + 1);
         if (!resolve_dir(L, rel.substr(0, slash), &parent) || !mkdirs_ov(L, parent)) {
@@ -333,7 +320,8 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
                 R.dirs++;
                 break;
             case '2':   // symlink: verbatim (never followed here: /usr/lib/_ncurses -> /usr/lib is a guest path)
-                if (have) { R.skipped++; break; }
+                if (have && !(replace && have != S_IFDIR)) { R.skipped++; break; }
+                if (replace) unlink(host.c_str());   // overlay copy only; a rootfs file is shadowed by the link
                 if (symlink(link.c_str(), host.c_str()) != 0) { R.errors++; break; }
                 R.symlinks++;
                 break;
@@ -365,11 +353,118 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
                 R.skipped++;
         }
     }
+    return "";
+}
+
+JailbreakResult install_bootstrap(const JailbreakOptions& o) {
+    JailbreakResult R;
+    auto fail = [&](const std::string& e) { R.error = e; return R; };
+    Layers L{o.rootfs, o.overlay};
+    struct stat st;
+    if (stat((o.rootfs + "/sbin/launchd").c_str(), &st) != 0) return fail("no rootfs at " + o.rootfs);
+    if (stat(o.overlay.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return fail("no overlay at " + o.overlay);
+
+    // gunzip into memory (the bootstrap is ~25 MB unpacked).
+    gzFile gz = gzopen(o.tarball.c_str(), "rb");
+    if (!gz) return fail("cannot open " + o.tarball);
+    std::vector<uint8_t> tar;
+    std::vector<uint8_t> buf(1 << 20);
+    int n;
+    while ((n = gzread(gz, buf.data(), (unsigned)buf.size())) > 0) tar.insert(tar.end(), buf.begin(), buf.begin() + n);
+    int zerr = 0;
+    const char* zmsg = gzerror(gz, &zerr);
+    gzclose(gz);
+    if (n < 0 || (zerr != Z_OK && zerr != Z_STREAM_END)) return fail(std::string("gunzip: ") + (zmsg ? zmsg : "error"));
+
+    if (std::string e = unpack_tar(tar, L, o, R, false, o.progress); !e.empty()) return fail(e);
     if (R.files == 0) return fail("tar: no files");
+
+    // APT 0.7 Strict (lib) 0.7.25.3-16 over the bootstrap's -14. Its https method (a link to http) offers TLS 1.2;
+    // -14's offers TLS 1.0 only, which GitHub Pages refuses (LukeZGD's repo: SSL -9836). Cydia also asks for the
+    // upgrade itself on first refresh (Essential, Priority required). The tarball is saurik's
+    // http://apt.saurik.com/debs/apt7-lib_0.7.25.3-16_iphoneos-arm.deb (SHA-256 dc31276f...183c985): its data.tar.lzma,
+    // owner root, plus /var/lib/dpkg/info/apt7-lib.list. GPL-2+, Debian apt 0.7.25.3 + saurik's patches.
+    {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+        static const unsigned char kApt[] = {
+#embed "bootstrap/apt7-lib_0.7.25.3-16.tar.gz"
+        };
+#pragma clang diagnostic pop
+        std::vector<uint8_t> apt;
+        z_stream z{};
+        if (inflateInit2(&z, 16 + MAX_WBITS) != Z_OK) return fail("apt7-lib: inflate");
+        z.next_in = (Bytef*)kApt;
+        z.avail_in = sizeof kApt;
+        std::vector<uint8_t> chunk(1 << 20);
+        int zr;
+        do {
+            z.next_out = chunk.data();
+            z.avail_out = (uInt)chunk.size();
+            zr = inflate(&z, Z_NO_FLUSH);
+            apt.insert(apt.end(), chunk.data(), chunk.data() + (chunk.size() - z.avail_out));
+        } while (zr == Z_OK);
+        inflateEnd(&z);
+        if (zr != Z_STREAM_END) return fail("apt7-lib: gunzip");
+        if (std::string e = unpack_tar(apt, L, o, R, true, nullptr); !e.empty()) return fail("apt7-lib: " + e);
+    }
+    {   // dpkg's status: drop com.saurik.patcyh's stanza, apt7-lib is -16 (stanzas end at a blank line)
+        std::string dir;
+        if (resolve_dir(L, "/private/var/lib/dpkg", &dir)) {
+            std::string path = o.overlay + dir + "/status";
+            std::ifstream in(path, std::ios::binary);
+            std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()), out;
+            for (size_t i = 0; i < s.size();) {
+                size_t e = s.find("\n\n", i);
+                e = e == std::string::npos ? s.size() : e + 2;
+                std::string st = s.substr(i, e - i);
+                if (st.rfind("Package: apt7-lib\n", 0) == 0) {
+                    auto set = [&](const std::string& from, const std::string& to) {
+                        size_t p = st.find(from);
+                        if (p != std::string::npos) st.replace(p, from.size(), to);
+                    };
+                    set("\nInstalled-Size: 2028\n", "\nInstalled-Size: 1660\n");
+                    set("\nVersion: 0.7.25.3-14\n", "\nVersion: 0.7.25.3-16\n");
+                }
+                if (st.rfind("Package: com.saurik.patcyh\n", 0) != 0) out += st;
+                i = e;
+            }
+            if (in && out != s) { in.close(); write_file(path, (const uint8_t*)out.data(), out.size(), 0644); }
+        }
+    }
 
     // No stashing: Cydia's first run would otherwise move /Applications, /usr/share, ... into /var/stash, which here
     // copies whole rootfs trees up into the overlay.
     write_file(o.overlay + "/.cydia_no_stash", nullptr, 0, 0644);
+    // Cydia's first run (Version 0) adds BigBoss, apt.modmyi.com, cydia.zodttd.com and ultrasn0w; the last three
+    // are gone and stay as failing repos. It imports /var/lib/cydia/metadata.plist into its preferences once, then
+    // deletes it: a Version 1 list there skips those defaults. ModMyi and ZodTTD live on as saurik's mirrors;
+    // apt.saurik.com is always written by Cydia itself.
+    static const char kSources[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "\t<key>Version</key><integer>1</integer>\n"
+        "\t<key>Sources</key>\n\t<dict>\n"
+        "\t\t<key>deb:http://apt.thebigboss.org/repofiles/cydia/:stable</key>\n"
+        "\t\t<dict><key>Type</key><string>deb</string><key>URI</key><string>http://apt.thebigboss.org/repofiles/cydia/</string>"
+        "<key>Distribution</key><string>stable</string><key>Sections</key><array><string>main</string></array></dict>\n"
+        "\t\t<key>deb:http://modmyi.saurik.com/:stable</key>\n"
+        "\t\t<dict><key>Type</key><string>deb</string><key>URI</key><string>http://modmyi.saurik.com/</string>"
+        "<key>Distribution</key><string>stable</string><key>Sections</key><array><string>main</string></array></dict>\n"
+        "\t\t<key>deb:http://zodttd.saurik.com/repo/cydia/:stable</key>\n"
+        "\t\t<dict><key>Type</key><string>deb</string><key>URI</key><string>http://zodttd.saurik.com/repo/cydia/</string>"
+        "<key>Distribution</key><string>stable</string><key>Sections</key><array><string>main</string></array></dict>\n"
+        "\t\t<key>deb:https://lukezgd.github.io/repo/:./</key>\n"
+        "\t\t<dict><key>Type</key><string>deb</string><key>URI</key><string>https://lukezgd.github.io/repo/</string>"
+        "<key>Distribution</key><string>./</string><key>Sections</key><array/></dict>\n"
+        "\t\t<key>deb:http://cydia.invoxiplaygames.uk/:./</key>\n"
+        "\t\t<dict><key>Type</key><string>deb</string><key>URI</key><string>http://cydia.invoxiplaygames.uk/</string>"
+        "<key>Distribution</key><string>./</string><key>Sections</key><array/></dict>\n"
+        "\t</dict>\n</dict>\n</plist>\n";
+    std::string meta_dir;
+    if (resolve_dir(L, "/private/var/lib/cydia", &meta_dir) && mkdirs_ov(L, meta_dir))
+        write_file(o.overlay + meta_dir + "/metadata.plist", (const uint8_t*)kSources, sizeof(kSources) - 1, 0644);
     // The Home screen icon comes from Cydia's own boot job (no /var/lib/cydia/firmware.ver yet: it runs uicache),
     // started by the syslogd wrapper (apprt/ios/guest/syslogd-wrap.c). installd's app cache is left alone.
     R.ok = R.errors == 0;
