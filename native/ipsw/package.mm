@@ -270,7 +270,10 @@ std::string package_os_tag(const Firmware* fw) {
 
 static const char* kStamp = ".purplish-package";
 // Bump when the package layout or content rules change: older packages are rebuilt (2 = pruned like prune.py).
-static const char* kVersionLine = "version\t3\n";   // 3: overlay-base has the GL override switch
+static const char* kVersionLine = "version\t4\n";   // 3: overlay-base has the GL override switch; 4: no language trim
+// Oldest stamp still accepted as is. 3 -> 4 only stopped the language trim: a v3 package keeps working (English only),
+// so it is not rebuilt; rebuilding would send the user through the IPSW restore again.
+static const char* kAcceptLines[] = {"version\t3\n", "version\t4\n"};
 
 bool package_ready(const std::string& pkgdir) {
     struct stat st;
@@ -280,7 +283,9 @@ bool package_ready(const std::string& pkgdir) {
     size_t n = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
     buf[n] = 0;
-    return strstr(buf, kVersionLine) && stat((pkgdir + "/rootfs/sbin/launchd").c_str(), &st) == 0 &&
+    bool ok = false;
+    for (const char* v : kAcceptLines) ok = ok || strstr(buf, v);
+    return ok && stat((pkgdir + "/rootfs/sbin/launchd").c_str(), &st) == 0 &&
            stat((pkgdir + "/overlay-base").c_str(), &st) == 0 && stat((pkgdir + "/DeviceTree.bin").c_str(), &st) == 0;
 }
 
@@ -309,9 +314,10 @@ static bool write_file(const std::string& p, const void* data, size_t n, std::st
     return true;
 }
 
-// Same trim as ~/Developer/ios-device-rootfs/tools/prune.py (the pushed package): data a boot never reads, which
-// otherwise costs first-boot and lookup work (mobileassetd unpacks PreinstalledAssets; CFBundle and lsd walk every
-// .lproj). English (en/English/Base) only: other Setup.app languages fall back to English.
+// Data a boot never reads, which otherwise costs first-boot and lookup work (mobileassetd unpacks PreinstalledAssets).
+// Nothing language related is trimmed (.lproj, keyboards, dictionaries, voices, CJK input data): Preferences.framework's
+// localizations are Setup.app's language list (PSLanguageSelector maps each AppleLanguages entry to one), so the old
+// English-only trim left Setup offering English alone.
 static uint64_t prune_rootfs(const std::string& T) {
     std::error_code ec;
     uint64_t removed = 0;
@@ -337,38 +343,7 @@ static uint64_t prune_rootfs(const std::string& T) {
     };
     for (auto x : {".Trashes", ".file", ".fseventsd"}) rm(x);
     rm("usr/standalone/update");
-    rm("usr/share/mecabra");
-    rm("usr/share/tokenizer");
     keep_only("private/var/mobile/Library/PreinstalledAssets", [](const std::string&) { return false; });
-    keep_only("System/Library/TextInput", [](const std::string& n) { return n == "TextInput_en.bundle" || n == "TextInput_emoji.bundle"; });
-    keep_only("System/Library/LinguisticData", [&](const std::string& n) {
-        return n == "en" || !fs::is_directory(fs::path(T) / "System/Library/LinguisticData" / n, ec); });
-    std::string vs = "System/Library/PrivateFrameworks/VoiceServices.framework";
-    keep_only(vs + "/TTSResources", [](const std::string& n) { return n.rfind("en-", 0) == 0 || n == "common" || n.find('.') != std::string::npos; });
-    keep_only(vs + "/RecognitionResources/Express", [](const std::string& n) {
-        return n.rfind("en-", 0) == 0 || n.size() < 4 || n.compare(n.size() - 4, 4, ".bin") != 0; });
-    rm("System/Library/PrivateFrameworks/CoreHandwriting.framework/CDModel-bin");
-    rm("System/Library/PrivateFrameworks/CoreHandwriting.framework/hant-unicode");
-    rm("System/Library/PrivateFrameworks/SportsWorkout.framework/voices");
-    // Non-English .lproj in every bundle that has en/English/Base (bundles without one keep all).
-    auto is_en = [](const std::string& n) { return n == "en.lproj" || n == "English.lproj" || n == "Base.lproj"; };
-    std::vector<std::string> drop;
-    for (auto it = fs::recursive_directory_iterator(T, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_directory(ec) || it->is_symlink(ec)) continue;
-        std::vector<std::string> lp;
-        bool has_en = false;
-        std::error_code e2;
-        for (auto& c : fs::directory_iterator(it->path(), e2)) {
-            std::string n = c.path().filename().string();
-            if (n.size() > 6 && n.compare(n.size() - 6, 6, ".lproj") == 0 && c.is_directory(e2) && !c.is_symlink(e2)) {
-                if (is_en(n)) has_en = true; else lp.push_back(fs::relative(c.path(), T, e2).string());
-            }
-        }
-        if (has_en) drop.insert(drop.end(), lp.begin(), lp.end());
-        std::string n = it->path().filename().string();
-        if (n.size() > 6 && n.compare(n.size() - 6, 6, ".lproj") == 0) it.disable_recursion_pending();
-    }
-    for (auto& d : drop) rm(d);
     return removed;
 }
 
