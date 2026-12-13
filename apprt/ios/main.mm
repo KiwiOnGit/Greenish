@@ -1236,7 +1236,11 @@ static void* emu_thread(void*) {
     // prepare failure, and booting on an unprepared pool dies at the first JIT block (KERN_CODESIGN_ERROR).
     // Logged before the check: a launch killed inside it still says which mode it tried and why (previous run).
     LOG("JIT mode: %s (%s)", purplish_jit_mode(), purplish_jit_mode_reason());
-    if (pool && g_safe_start) {
+    // iOS 26+ has one mode (dual, debugger-blessed) and the check cannot hang there any more (it looks at the pages
+    // before calling), so a safe start has nothing to avoid: check and boot as usual. 2026-12-13: a launch quit while
+    // the check hung made the next launch refuse a pool that was blessed and working.
+    if (pool && g_safe_start && txm) LOG("Safe start on iOS 26+: same JIT mode as always, checking the pool as usual.");
+    if (pool && g_safe_start && !txm) {
         LOG("Safe start: JIT pool check skipped, the emulator will not start this time.");
         pool = false;
     } else if (pool) {

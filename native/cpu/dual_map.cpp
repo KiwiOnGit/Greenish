@@ -252,6 +252,8 @@ extern "C" void dynarmic_jit_pressure_stats(unsigned long long* reclaims, unsign
 
 namespace {
 
+constexpr uintptr_t kBlessLimit = 0x1000000000;   // 64 GB: what a 9-hex-digit bless address reaches
+
 // One dual-mapped region (RX + RW alias) of `size` bytes.
 bool map_region(size_t size, void** rx, void** rw) {
 #if TARGET_OS_IPHONE
@@ -263,12 +265,25 @@ bool map_region(size_t size, void** rx, void** rw) {
         if (!said) { said = true; fprintf(stderr, "[jit] no debugger attached: cannot prepare JIT memory\n"); }
         return false;
     }
-    void* x = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (x == MAP_FAILED) return false;
     // Only iOS 26+ (TXM) needs the debugger to prepare the region. Before that CS_DEBUGGED is enough, and the brk
     // would kill us under a debugger that does not speak the protocol (self-JIT helper, TrollStore "Open with JIT").
     static const bool txm = [] { char v[32] = {}; size_t vn = sizeof v - 1;
                                  return sysctlbyname("kern.osproductversion", v, &vn, nullptr, 0) != 0 || atoi(v) >= 26; }();
+    void* x = MAP_FAILED;
+    if (traced && txm) {
+        // StikJIT up to a9ccad9 (built-in helper; the StikDebug app too) blesses with 9 hex address digits: a region
+        // at or above 64 GB is blessed at the wrong address and never runs code (iOS 27, 1 GB pool at 0x7000000000:
+        // the pool check hung). Ask for a place below 64 GB; keep one only if it ends there.
+        for (uintptr_t hint = 0x200000000; !(x != MAP_FAILED) && hint + size <= kBlessLimit; hint += 0x40000000) {
+            void* p = mmap((void*)hint, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED) continue;
+            if ((uintptr_t)p + size <= kBlessLimit) { x = p; break; }
+            munmap(p, size);
+        }
+        if (x == MAP_FAILED) fprintf(stderr, "[jit] no %zu MB hole below 64 GB: a 9-digit bless will miss the pool\n", size >> 20);
+    }
+    if (x == MAP_FAILED) x = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (x == MAP_FAILED) return false;
     if (traced && txm) purplish_jit_prepare(x, size);
     vm_address_t w = 0;
     vm_prot_t cur, max;
@@ -483,8 +498,8 @@ struct Pool {
         rx = (char*)x; rw = (char*)w; on = true;
         if (give_back) { given.assign(size / kPg, 0); freed_at.assign(size / kPg, 0); }
         next_report = 8u << 20;
-        fprintf(stderr, "[jit] pool %zu MB ready, %s\n", mb, purplish_jit_mode());
-        jit_step("jit: pool %zu MB ready, %s (%s)", mb, purplish_jit_mode(), g_mode_why);
+        fprintf(stderr, "[jit] pool %zu MB ready at RX %p RW %p, %s\n", mb, (void*)rx, (void*)rw, purplish_jit_mode());
+        jit_step("jit: pool %zu MB ready at RX %p RW %p, %s (%s)", mb, (void*)rx, (void*)rw, purplish_jit_mode(), g_mode_why);
         gov_start();
         if (stats) {
             // IOSUSER_JIT_STATS_SECS: report interval (default 10 s).
@@ -1009,12 +1024,25 @@ extern "C" bool purplish_jit_pool_verify(bool reprepare) {
         g_pool.setup();
         if (!g_pool.on) return false;
     }
-    if (runs()) return true;
+    // reprepare = iOS 26+ with the debugger still attached. A page the debugger blessed was written by it, so it is
+    // resident; an unblessed one never was. Calling into an unblessed page under the debugger does not signal us: the
+    // fault stops at the debugger and the check hangs (iOS 27 2026-12-13: StikJIT blessed a pool at 0x7000000000 at
+    // the wrong address). So look first; this runs no code. mincore failing = unknown: call as before.
+    auto blessed = [&] {
+        if (!reprepare) return true;
+        char a = 0, b = 0;
+        const size_t last = g_pool.size - Pool::kPg;
+        if (mincore(g_pool.rx, 1, &a) != 0 || mincore(g_pool.rx + last, 1, &b) != 0) return true;
+        const bool ok = (a & MINCORE_INCORE) && (b & MINCORE_INCORE);
+        jit_step("jit check: pool pages %s by the debugger (first %d, last %d)", ok ? "blessed" : "NOT blessed", a & 1, b & 1);
+        return ok;
+    };
+    if (blessed() && runs()) return true;
 #if TARGET_OS_IPHONE
     for (int i = 1; reprepare && i <= 2 && jit_traced(); i++) {
         fprintf(stderr, "[jit] pool does not run code: asking the debugger to prepare it again (try %d)\n", i);
         purplish_jit_prepare(g_pool.rx, g_pool.size);
-        if (runs()) { fprintf(stderr, "[jit] pool runs code after prepare try %d\n", i); return true; }
+        if (blessed() && runs()) { fprintf(stderr, "[jit] pool runs code after prepare try %d\n", i); return true; }
     }
 #endif
     fprintf(stderr, "[jit] pool cannot run code: no JIT\n");
