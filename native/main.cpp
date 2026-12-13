@@ -911,13 +911,14 @@ int main(int argc, char** argv) {
     // registry, GL host and JIT pool. Runs on its own host thread (on_reboot comes from launchd's own guest thread).
     // The shutdown spinner. A real iPhone shows it once the UI is gone until power off; iOS 6 userland never draws it.
     const int sw = (int)pdev.screen_w, sh = (int)pdev.screen_h;
-    auto start_spinner = [&, disp, sw, sh] {
+    const float sscale = pdev.display_scale ? (float)pdev.display_scale : (sw >= 640 ? 2.0f : 1.0f);   // px per pt
+    auto start_spinner = [&, disp, sw, sh, sscale] {
         if (spinning.exchange(true)) return;
         spin_t0 = since_start();
-        std::thread([&, disp, sw, sh] {
+        std::thread([&, disp, sw, sh, sscale] {
             std::vector<uint32_t> fb((size_t)sw * sh);
             for (int step = 0;; step++) {
-                host::draw_spinner(fb.data(), sw, sh, step);
+                host::draw_spinner(fb.data(), sw, sh, step, sscale);
                 if (!spinning.load(std::memory_order_relaxed)) break;
                 disp->present(fb.data(), sw);
                 std::this_thread::sleep_for(std::chrono::milliseconds(host::kSpinnerStepMs));
