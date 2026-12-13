@@ -16,6 +16,8 @@ int gles_ios_writeback(struct CPUState *cpu, uint32_t base);   /* 1+ = surfaces 
 void gles_ios_set_lazy_flush(bool on);
 void gles_ios_set_framebuffer_fetch(bool on);
 void gles_ios_mark_written(const void *host, size_t len);
+/* A guest IOSurface was written (unlocked for write): bound surface textures compare their memory again. */
+void gles_ios_surface_written(void);
 void gles_ios_reset(void);
 /* A guest task died: queue its address space (the CPUState.opaque of its calls); the next call deletes the native
  * contexts and sharegroups it still owns. Any thread, takes no GL. */

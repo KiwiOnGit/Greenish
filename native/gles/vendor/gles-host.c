@@ -497,8 +497,32 @@ typedef struct {
     /* PURPLISH_GL_SHADOW (gles_surface_reload): the guest pixels last uploaded, as fetched; NULL when
      * unknown. Freed with the struct (gles_surface_free). */
     uint8_t *shadow;
+    /* gles_refresh_surfaces: the check epoch and time this surface's memory was last compared. */
+    uint64_t checked_epoch, checked_ns;
     ram_addr_t pages[];
 } GLESSurface;
+
+/*
+ * There is no guest write log here (gles_compat_page_dirty: every page dirty), so before this
+ * each draw re-read and compared every sampled surface in full: on the iPhone, backboardd's
+ * Settings scroll re-read the same surfaces ~1000 times a second, and 96-100% were unchanged
+ * (about 3 s of memcpy/memcmp per minute on its composite thread). A surface is now compared at
+ * most once per check epoch. The epoch moves at whatever can change surface memory between two
+ * draws: a present or writeback from any context, a guest IOSurface unlock (gles_ios_surface_written),
+ * and GLES_RECHECK_NS of time, the bound for CPU writes nothing announces.
+ * With the shadow compare in place (gles_surface_matches_shadow) Home's surface check went 55 -> 26
+ * us a draw, Settings' 22 -> 8 (iPhone 16 Pro, iOS 6.1.4). iPhone host only, like PURPLISH_GL_SHADOW;
+ * PURPLISH_GL_RECHECK=0 compares at every draw again.
+ */
+#define GLES_RECHECK_NS 4000000ull
+static uint64_t gles_check_epoch = 1;
+#ifndef GLES_HOST_EAGL2
+static int gles_recheck_on = 0;   /* measured on the iPhone host only (macOS, browser: as before) */
+#else
+static int gles_recheck_on = -1;
+#endif
+static inline void gles_epoch_bump(void) { __atomic_add_fetch(&gles_check_epoch, 1, __ATOMIC_RELAXED); }
+void gles_ios_surface_written(void) { gles_epoch_bump(); }
 #define GLES_SURFACE_SNAP_BYTES 36
 QEMU_BUILD_BUG_ON(offsetof(GLESSurface, dirty) >= GLES_SURFACE_SNAP_BYTES ||
                   offsetof(GLESSurface, gen) < GLES_SURFACE_SNAP_BYTES);
@@ -6438,6 +6462,34 @@ static void gles_surface_fetch(GLESSurface *s, uint8_t *pixels)
 }
 
 /*
+ * Whether `s`'s memory still holds its shadow (the pixels last uploaded, as fetched), compared in
+ * place: no copy out first. Nearly every surface a frame re-checks is unchanged, so this saves the
+ * fetch's copy and allocation and leaves one read of the memory, which stops at the first change.
+ */
+static bool gles_surface_matches_shadow(const GLESSurface *s)
+{
+    unsigned rowbytes = s->width * gles_surface_bpp(s->format);
+
+    if (!s->shadow) return false;
+    WITH_RCU_READ_LOCK_GUARD() {
+        for (unsigned row = 0; row < s->height; row++) {
+            uint64_t off = (s->base & ~TARGET_PAGE_MASK) + (uint64_t)row * s->stride;
+            const uint8_t *want = s->shadow + (size_t)row * rowbytes;
+
+            for (unsigned done = 0; done < rowbytes;) {
+                uint64_t at = off + done;
+                unsigned in = at & ~TARGET_PAGE_MASK;
+                unsigned n = MIN(rowbytes - done, TARGET_PAGE_SIZE - in);
+
+                if (memcmp(want + done, qemu_map_ram_ptr(NULL, s->pages[at >> TARGET_PAGE_BITS] + in), n)) return false;
+                done += n;
+            }
+        }
+    }
+    return true;
+}
+
+/*
  * Whether the calling process still maps `s`'s memory where it was bound. A refresh
  * re-reads a surface's pages when they are written, but the pages were found at the
  * bind: once the guest frees the surface's memory or gives it back (6.x CoreAnimation
@@ -7134,6 +7186,7 @@ static void gp_wb_note(const GLESSurface *s)
 }
 static int gles_surface_writeback(CPUState *cpu, GLuint texture, GLESSurface *s)
 {
+    gles_epoch_bump();      /* guest memory changes: surfaces sampling it compare again */
     uint64_t t0 = GP_T0();
     if (t0) gp_wb_note(s);
     int r = gles_surface_writeback_1(cpu, texture, s);
@@ -7426,6 +7479,17 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
         GL_COLOR_ATTACHMENT0_EXT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT, &kind);
     if (kind == GL_TEXTURE) glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT,
         GL_COLOR_ATTACHMENT0_EXT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_EXT, &attachment);
+    if (gles_recheck_on < 0) {
+        const char *e = getenv("PURPLISH_GL_RECHECK");
+        gles_recheck_on = e ? atoi(e) : 1;
+    }
+    bool recheck = gles_recheck_on > 0;
+    uint64_t epoch = __atomic_load_n(&gles_check_epoch, __ATOMIC_RELAXED), now = 0;
+    if (recheck) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    }
     bool ok = true;
     for (unsigned unit = 0; unit < GLES_MAX_TEXUNITS && unit < units && ok; unit++) {
         glActiveTexture(GL_TEXTURE0 + unit);
@@ -7443,6 +7507,11 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
             if (surface->dirty) { WSTAT(6); continue; }
             if (surface->detached) { WSTAT(7); continue; }
             if (surface->npages) {      /* re-read only memory written since its upload */
+                if (recheck) {
+                    if (surface->checked_epoch == epoch && now - surface->checked_ns < GLES_RECHECK_NS) continue;
+                    surface->checked_epoch = epoch;
+                    surface->checked_ns = now;
+                }
                 if (!gles_surface_changed(surface)) { WSTAT(9); continue; }
                 if (!gles_surface_mapped(cpu, surface)) {
                     WSTAT(8);
@@ -7451,6 +7520,11 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
                     continue;
                 }
                 WSTAT(5);
+                if (gles_shadow_on > 0 && gles_surface_matches_shadow(surface)) {
+                    gp_cnt[GP_ROT]++;
+                    surface->gen = gles_gen;    /* the texture already holds this memory */
+                    continue;
+                }
                 if (gles_surface_reload(surface)) { ok = false; break; }
                 continue;
             }
@@ -8831,6 +8905,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
 
     case GLES_OP_PRESENT: {
         uint64_t t0 = gles_t();
+        gles_epoch_bump();
 
         gles_present_to_panel();
         gh.t_present += gles_t() - t0;
@@ -8873,6 +8948,7 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
 
     case GLES_OP_PRESENT_SURFACE: {  /* base, stride, w, h, format */
         uint64_t t0 = gles_t();
+        gles_epoch_bump();
         if (!gles_resolve_drawable()) return -1;
 
         /*

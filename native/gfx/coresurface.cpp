@@ -7,6 +7,11 @@
 
 #include "gfx.h"
 
+// GL bridge (native/gles): a written surface makes bound surface textures compare their memory
+// again. Weak: absent when the core is built without the bridge (IOS_USER_GLES=OFF).
+extern "C" void gles_ios_surface_written(void) __attribute__((weak));
+static inline void surfaceWritten() { if (gles_ios_surface_written) gles_ios_surface_written(); }
+
 namespace gfx {
 namespace {
 
@@ -332,7 +337,7 @@ struct CoreSurfaceClient : UserClient {
                 std::lock_guard<std::mutex> lk(g->mu);
                 auto s = g->find((uint32_t)sIn[0]);
                 if (!s) return kIOReturnNotFound;
-                if (!(nIn >= 2 && (sIn[1] & 1))) s->seed++;
+                if (!(nIn >= 2 && (sIn[1] & 1))) { s->seed++; surfaceWritten(); }
                 return kIOReturnSuccess;
             }
             case 5:   // SetYCbCrMatrix: accepted
@@ -399,7 +404,7 @@ struct CoreSurfaceClient : UserClient {
                 std::lock_guard<std::mutex> lk(g->mu);
                 auto s = g->find(get32(in));
                 if (!s) return kIOReturnNotFound;
-                if (!(get32(in + 4) & 1)) s->seed++;  // kIOSurfaceLockReadOnly keeps the seed
+                if (!(get32(in + 4) & 1)) { s->seed++; surfaceWritten(); }  // kIOSurfaceLockReadOnly keeps the seed
                 g->writeState(*s);
                 if (stOut && outCap >= 4) { memcpy(stOut, &s->seed, 4); *stOutSize = 4; }
                 return kIOReturnSuccess;
