@@ -10,8 +10,8 @@
 <key>CFBundleDisplayName</key><string>Purplish JIT</string>
 <key>CFBundlePackageType</key><string>XPC!</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleShortVersionString</key><string>0.5.2</string>
-<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleShortVersionString</key><string>0.5.3</string>
+<key>CFBundleVersion</key><string>13</string>
 <key>NSExtension</key><dict>
   <key>NSExtensionPointIdentifier</key><string>com.apple.ar.viewer</string>
   <key>NSExtensionPrincipalClass</key><string>PurplishJITHelper</string>
