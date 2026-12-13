@@ -108,6 +108,7 @@ protocol EmulatorBackend: AnyObject {
     func buildRootfs()  // get iOS from Apple's IPSW (phase .needRootfs waits for it)
     func rootfsProgress() -> Double   // 0...1 while .installing
     func eraseDevice() -> Bool   // deletes the downloaded iOS (phase goes .needRootfs); true = iOS was running and powers off first
+    func shutDown(force: Bool) -> Bool   // iOS running: shut down (iOS does it) or force (host ends it); true = asked
     func eraseIOS() -> Bool   // fresh iOS install (Setup.app at the next start), never boots; true = iOS was running and powers off
     func installIPA(path: String) -> Bool   // hand an IPA to the running iOS (the file at path is moved); false = refused
     func installRefusal() -> String   // why the last installIPA said no ("" = no reason given), e.g. MinimumOSVersion too high

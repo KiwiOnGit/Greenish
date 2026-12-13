@@ -287,6 +287,19 @@ extern "C" int purplish_erase_ios(void) {
     LOG("iPhone will be erased at the next start");
     return 0;
 }
+// Menu > Shut Down / Force Shut Down (UI), iOS running only. Shut Down: iOS shuts down as launchd does it (every
+// job gets SIGTERM and exits), then powers off (native/main.cpp ios_user_request_shutdown). Force: the host ends
+// every task at once, as Erase does. Either way the startup page comes back. 1 = asked, 0 = not running.
+extern "C" bool ios_user_request_shutdown(void);   // native/main.cpp
+extern "C" int purplish_shut_down(bool force) {
+    if (g_ui_phase.load() != UI_BOOTING) return 0;
+    if (force ? ios_user_request_reboot(8) : ios_user_request_shutdown()) {
+        LOG(force ? "Force Shut Down: powering iOS off now" : "Shut Down: asking iOS to shut down");
+        return 1;
+    }
+    return 0;
+}
+
 
 // Erase Device (UI): deletes the downloaded iOS package, so the device asks to download it again. Running: iOS powers
 // off first (the reboot hook wipes it). Off, ready or waiting: wiped now. Not while installing.

@@ -48,6 +48,7 @@ final class MockBackend: EmulatorBackend {
     func start() { tapped = Date() }
     func buildRootfs() { buildT = Date() }
     func eraseIOS() -> Bool { print("erase iOS"); return true }
+    func shutDown(force: Bool) -> Bool { NSLog("shut down%@", force ? " (force)" : ""); return true }
     func eraseDevice() -> Bool { print("erase device"); return true }
     // Fake installs: each queued IPA takes 6 s once "iOS" runs.
     private var ipaQueue: [String] = []

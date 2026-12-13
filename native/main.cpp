@@ -114,6 +114,18 @@ extern "C" bool ios_user_request_reboot(int howto) {
     return true;
 }
 
+// ios_user_request_shutdown: the host app asks iOS to shut down properly, without SpringBoard's slider. launchd
+// (pid 1) gets SIGTERM, as on a Mac: it sends every job SIGTERM, waits for them, then calls reboot(RB_AUTOBOOT)
+// (its reboot_flags stay 0 without reboot2()). That one reboot() is turned into RB_HALT. If iOS is not down after
+// kShutdownGraceS, the host powers it off itself: daemons are gone within a second, but a job that is dirty (open
+// transaction, e.g. AppleIDAuthAgent just after boot) only gets SIGTERM from proc_terminate and may hold launchd
+// for its whole transaction (16.8 s on the phone). False when this run cannot (not booted yet, launchd gone).
+static std::atomic<bool> g_halt_next{false};
+static std::atomic<unsigned> g_reboots{0};   // on_reboot calls: the fallback timer checks none came meanwhile
+static std::function<bool()> g_host_shutdown;
+static constexpr int kShutdownGraceS = 5;
+extern "C" bool ios_user_request_shutdown(void) { return g_host_shutdown && g_host_shutdown(); }
+
 // ios_user_memory_pressure: the host app was backgrounded or got a memory warning. Kills the apps the guest
 // has suspended (as jetsam would) and posts EVFILT_VM pressure to the rest. -1 before the kernel is up.
 static std::function<int(const char*)> g_host_pressure;
@@ -999,6 +1011,11 @@ int main(int argc, char** argv) {
     if (g_gles) k.on_task_mem_gone = [](mem::GuestMem* m) { g_gles->drop_owner(m); };   // gles_service's opaque
 #endif
     k.on_reboot = [&, argv](int howto) {
+        g_reboots++;
+        if (g_halt_next.exchange(false) && !(howto & 8)) {
+            fprintf(stderr, "ios-user: shutdown asked by the host: reboot(0x%x) becomes RB_HALT\n", howto);
+            howto |= 8;
+        }
         if (reboot_mode == RebootMode::Warm) {
             if (rebooting.exchange(true)) return;
             std::thread(warm_reboot, howto).detach();
@@ -1043,6 +1060,26 @@ int main(int argc, char** argv) {
 
     // Host-side restart (Erase iPhone while iOS runs): no guest shutdown, every task just ends. Warm mode only.
     if (reboot_mode == RebootMode::Warm) g_host_reboot = [&](int howto) { k.on_reboot(howto); };
+    g_host_shutdown = [&]() -> bool {
+        if (rebooting) return false;
+        {
+            std::lock_guard<std::mutex> lk(k.ipc.mu);
+            kern::Task* l = k.find_task(1);
+            if (!l || l->zombie || l->exiting) return false;
+            g_halt_next = true;
+            fprintf(stderr, "ios-user: shutdown asked by the host: SIGTERM to launchd\n");
+            k.post_signal(*l, SIGTERM);
+        }
+        start_spinner();   // at once, as the slider's shutdown shows it (backboardd's SIGTERM exit never starts it on iOS 6)
+        unsigned gen = g_reboots.load();
+        std::thread([&, gen] {
+            std::this_thread::sleep_for(std::chrono::seconds(kShutdownGraceS));
+            if (g_reboots.load() != gen || !g_halt_next.exchange(false)) return;   // iOS went down (or was restarted)
+            fprintf(stderr, "ios-user: iOS still up %d s after the shutdown request: powering off\n", kShutdownGraceS);
+            k.on_reboot(8);
+        }).detach();
+        return true;
+    };
 
     // PNG dumps (only when the frame count moved) and the input script, off the guest threads.
     std::vector<ScriptCmd> script = script_path.empty() ? std::vector<ScriptCmd>{} : load_script(script_path);
@@ -1179,6 +1216,8 @@ int main(int argc, char** argv) {
                     else bio::set_finger_known(w[1] == "known");
                 } else if (w[0] == "png" && w.size() > 1 && !png_dir.empty()) {
                     disp->savePNG(png_dir + "/" + w[1] + ".png");
+                } else if (w[0] == "shutdown") {   // what the app's Shut Down does: SIGTERM to launchd, its reboot() halts
+                    if (!ios_user_request_shutdown()) fprintf(stderr, "[glue] shutdown: not now\n");
                 } else if (w[0] == "poweroff") {   // test hook: reboot(RB_HALT) at the end of a shutdown
                     k.on_reboot(8);
                 } else if (w[0] == "restart") {   // test hook: what launchd's reboot(RB_AUTOBOOT) does at the end of a shutdown

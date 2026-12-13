@@ -671,6 +671,15 @@ struct CornerMenu: View {
                 }
             }
             .pickerStyle(.inline)
+            // Shut Down: iOS shuts down itself (no slider). Force Shut Down: the host ends it at once, like pulling the battery.
+            if m.phase == .running {
+                Section {
+                    Button(role: .destructive) { _ = m.backend.shutDown(force: true) } label: {
+                        Label("Force Shut Down", systemImage: "bolt.slash")
+                    }
+                    Button { _ = m.backend.shutDown(force: false) } label: { Label("Shut Down", systemImage: "power") }
+                }
+            }
             // Hardware keys: Buttons Hidden (Adaptive) has no others; the 3D model has no ring/silent switch to flip.
             Section {
                 if keys {

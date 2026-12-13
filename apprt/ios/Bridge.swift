@@ -49,6 +49,7 @@ final class DeviceBackend: EmulatorBackend {
     func setProfile(_ p: String) -> Bool { purplish_set_profile(p) }
     func buildRootfs() { purplish_rootfs_build() }
     func eraseIOS() -> Bool { purplish_erase_ios() != 0 }
+    func shutDown(force: Bool) -> Bool { purplish_shut_down(force) != 0 }
     func eraseDevice() -> Bool { purplish_erase_device() != 0 }
     func rootfsProgress() -> Double { purplish_rootfs_progress() }
     func installIPA(path: String) -> Bool { purplish_install_ipa(path) }
