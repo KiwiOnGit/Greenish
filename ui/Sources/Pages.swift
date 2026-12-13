@@ -664,7 +664,7 @@ struct GraphicsPage: View {
             } header: {
                 Text("Experimental")
             } footer: {
-                Text("iOS 6 only. Runs iOS at 120 Hz instead of 60. Smoother scrolling and animations on 120 Hz screens, but more heat and battery. Some games run too fast. Applies from the next iOS start.")
+                Text("iOS 6 only")
             }
         }
         .formStyle(.grouped)
