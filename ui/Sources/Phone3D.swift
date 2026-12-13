@@ -1583,7 +1583,9 @@ private func setRate(_ v: SCNView, _ m: StageMode) {
 #else
     let full = 120
 #endif
-    let want = m == .real ? 60 : full
+    // Experimental 120 Hz guest (PURPLISH_VSYNC_HZ): Real Size keeps up with it.
+    let guest = getenv("PURPLISH_VSYNC_HZ").flatMap { Int(String(cString: $0)) } ?? 60
+    let want = m == .real ? min(full, max(60, guest)) : full
     if v.preferredFramesPerSecond != want { v.preferredFramesPerSecond = want }
 }
 

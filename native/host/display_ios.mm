@@ -214,13 +214,20 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
     const bool first = !headless && !hooked;
     if (first) hooked = true;
     // 60 Hz locked: iOS 6 backboardd/CoreAnimation assume a 60 Hz panel (period in the vsync message).
-    if (first && (perf::on || g_hostVsync))
+    // Experimental 120 Hz (cb.vsyncHz from PURPLISH_VSYNC_HZ, main.cpp; iOS 6 only): the guest panel and this
+    // link move together. Set at each display (each iOS start), so the setting applies without relaunching the app.
+    if (!headless && (perf::on || g_hostVsync)) {
+        const float hz = (float)d->cb.vsyncHz;
         dispatch_async(dispatch_get_main_queue(), ^{
             static IUTicker* ticker = [IUTicker new];
-            CADisplayLink* l = [CADisplayLink displayLinkWithTarget:ticker selector:@selector(tick:)];
-            l.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
-            [l addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+            static CADisplayLink* l = nil;
+            if (!l) {
+                l = [CADisplayLink displayLinkWithTarget:ticker selector:@selector(tick:)];
+                [l addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+            }
+            l.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
         });
+    }
     // Device motion -> guest accelerometer + gyro HID services (iOS 6 profile). Raw CoreMotion samples at
     // 100 Hz, turned from the host's device frame into its window's frame: the guest screen is always drawn
     // upright in the window, so the guest must feel the window's "up". The host UI is portrait-only (iPhone and

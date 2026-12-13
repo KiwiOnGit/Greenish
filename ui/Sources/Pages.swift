@@ -659,6 +659,13 @@ struct GraphicsPage: View {
             Section("Debug") {
                 Toggle("Show FPS", isOn: $m.showFPS)
             }
+            Section {
+                Toggle("120 Hz", isOn: $m.hz120)
+            } header: {
+                Text("Experimental")
+            } footer: {
+                Text("iOS 6 only. Runs iOS at 120 Hz instead of 60. Smoother scrolling and animations on 120 Hz screens, but more heat and battery. Some games run too fast. Applies from the next iOS start.")
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("Graphics")

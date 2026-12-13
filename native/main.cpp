@@ -635,6 +635,13 @@ int main(int argc, char** argv) {
         }
         hidDev->button(map[(int)b], down);
     };
+    // Experimental 120 Hz (Settings > Graphics, PURPLISH_VSYNC_HZ=30..240): iOS 6 only for now; tried there only.
+    double vsync_hz = 60;
+    if (const char* e = getenv("PURPLISH_VSYNC_HZ"); e && atoi(profile::os().version) == 6) {
+        double hz = atof(e);
+        if (hz >= 30 && hz <= 240) vsync_hz = hz;
+    }
+    dcb.vsyncHz = vsync_hz;
     std::unique_ptr<host::Display> display = host::Display::create((int)pdev.screen_w, (int)pdev.screen_h, "ios-user: " + exe, dcb, headless);
     if (!display) { fprintf(stderr, "ios-user: cannot create the display window\n"); return 1; }
     // --api: frames and input for an embedding app (Electron / three.js, apprt/electron). Hooks set below once
@@ -649,6 +656,7 @@ int main(int argc, char** argv) {
     std::shared_ptr<gfx::Gfx> gfxDev;
     {
         gfx::Config gc;
+        gc.vsyncHz = vsync_hz;
         gc.trace = trace || getenv("IOSUSER_GFX_TRACE");
         gc.v6 = profile::os().gfx_v6;
         gc.info_v5 = profile::os().surface_info_v5;

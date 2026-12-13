@@ -244,6 +244,14 @@ final class EmuModel: ObservableObject {
 
     // Saved to Documents/purplish.env, read by the app at launch (main.mm): apply next start.
     @Published var perfLog: Bool { didSet { setEnv("PURPLISH_PERF", perfLog ? "1" : nil) } }
+    /// Settings > Graphics > Experimental > 120 Hz: guest panel and host display link at 120 Hz
+    /// (PURPLISH_VSYNC_HZ, native/gfx/surface.cpp). Set in this process too, so it applies from the next iOS start.
+    @Published var hz120: Bool {
+        didSet {
+            writeEnv("PURPLISH_VSYNC_HZ", hz120 ? "120" : nil)
+            if hz120 { setenv("PURPLISH_VSYNC_HZ", "120", 1) } else { unsetenv("PURPLISH_VSYNC_HZ") }
+        }
+    }
     /// Settings > Graphics > Show FPS (debug, off by default): GL and screen frame rates over the phone. Saved in
     /// UserDefaults, applies at once.
     @Published var hideButtons: Bool = UserDefaults.standard.bool(forKey: "hideButtons") {
@@ -517,6 +525,7 @@ final class EmuModel: ObservableObject {
         envURL = PlatformInfo.documentsURL.appendingPathComponent("purplish.env")
         let env = EmuModel.readEnv(envURL)
         perfLog = (Int(env["PURPLISH_PERF"] ?? "0") ?? 0) != 0
+        hz120 = env["PURPLISH_VSYNC_HZ"] == "120"
         jitCacheMB = Int(env["PURPLISH_POOL_MB"] ?? "") ?? 0
         precompileDefault = UserDefaults.standard.bool(forKey: "pcacheDefault")
         precompileOverride = UserDefaults.standard.dictionary(forKey: "pcacheOverride") as? [String: Bool] ?? [:]
