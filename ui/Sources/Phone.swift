@@ -319,7 +319,7 @@ struct PhoneView: View {
 
     /// iPhone 4 at real size.
     /// Also places the 3D phone in Real Size (Phone3D.swift). width: the safe-area width.
-    /// fit (Best Fit): the whole body, centred, never trimmed: real size when it fits, else scaled down to fit.
+    /// fit (Best Fit): the whole body at the bottom, never trimmed: real size when it fits, else scaled down to fit.
     static func realLayout(width gw: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets, fit: Bool = false) -> Layout {
         // Host with a home indicator: the phone sits low, the Home button rests just above the
         // indicator and the chin runs off the bottom edge, so fit only needs body top to Home button
@@ -349,7 +349,9 @@ struct PhoneView: View {
         let chin = PhoneSpec.current.bodyH - PhoneSpec.current.screenTop - PhoneSpec.current.screenH // screen bottom to body bottom, mm
         let homeOff = (PhoneSpec.current.homeY - PhoneSpec.current.screenTop - PhoneSpec.current.screenH) * (chin - trimChin) / chin
         let bw = PhoneSpec.current.bodyW * k, bh = (PhoneSpec.current.bodyH - trim - trimChin) * k
-        let by = pad ? topGap + max(0, avail - bh) / 2
+        // Best Fit: scaled to fit but resting at the bottom, like Real Size (spare room goes above it). iPad and wide
+        // hosts at real size: centred.
+        let by = pad ? topGap + max(0, avail - bh) * (fit ? 1 : 0.5)
                : whole ? H - bottomGap - bh
                        : H - bottomGap - PhoneSpec.current.homeD * k / 2 - (top + PhoneSpec.current.screenH + homeOff) * k
         let sh = PhoneSpec.current.screenH * k
