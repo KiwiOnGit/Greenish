@@ -188,10 +188,11 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
 else()
     set(_ui_fw "-framework AppKit")
 endif()
-# App builds: Metal screen upscaler (host/upscale.mm); the CLI window (display.mm) does without.
+# App builds: Metal screen upscaler (host/upscale.mm) and frame generation (host/framegen.mm); the CLI window
+# (display.mm) does without.
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
-    target_sources(ios-user PRIVATE host/upscale.mm host/location.mm)
-    set_source_files_properties(host/upscale.mm host/location.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_sources(ios-user PRIVATE host/upscale.mm host/framegen.mm host/location.mm)
+    set_source_files_properties(host/upscale.mm host/framegen.mm host/location.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(ios-user PRIVATE "-framework Metal" "-framework CoreLocation")
 endif()
 target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework ImageIO" "-framework CoreText"

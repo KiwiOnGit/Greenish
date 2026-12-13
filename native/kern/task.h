@@ -138,6 +138,9 @@ struct Task {
     std::atomic<int> fork_gate{0};           // soft memory: forks in progress; other threads park outside the Jit (Kernel::fork_quiesce)
     std::atomic<bool> exiting{false};
     std::atomic<uint64_t> insns{0};          // IOSUSER_STATS: guest instructions run by this task
+    std::atomic<bool> gl_used{false};        // made a guest GL call (main.cpp gles_service): experimental 120 Hz cap
+    std::atomic<int> pace_hz{-1};            // 120 Hz cap for this task's GL presents: -1 not decided yet, 0 none
+    std::atomic<uint64_t> pace_due_ns{0};    // earliest steady-clock time of its next present (main.cpp gles_service)
     bool zombie = false;                     // all threads gone, waiting for wait4 (under Ipc::mu)
     bool reaped = false;
     uint32_t p_dirty = 0;                    // xnu proc p_dirty (P_DIRTY_* bits), proc_info DIRTYCONTROL / TERMINATE (under Ipc::mu)

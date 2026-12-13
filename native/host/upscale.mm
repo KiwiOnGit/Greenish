@@ -1,4 +1,5 @@
 #import "upscale.h"
+#import "framegen.h"
 #import <Metal/Metal.h>
 
 #include <cmath>
@@ -136,7 +137,8 @@ fragment float4 fs_rcas(VO in [[stage_in]], texture2d<float> t [[texture(0)]], c
 
 struct PUUniforms { float src[2]; float dst[2]; float sharp; };
 
-static constexpr int kRing = 3;
+static constexpr int kRing = 5;       // frame slots: a command buffer reads up to two (frame generation: prev + cur)
+static constexpr int kInflight = 3;   // command buffers in flight; kRing >= kInflight + 2 keeps written slots unread
 
 // Settings > Graphics (purplish_set_upscale): kept here so a call before the view exists still applies.
 static int g_mode = 1;
@@ -154,6 +156,33 @@ static __weak PUUpscaler* g_live = nil;
     dispatch_semaphore_t _inflight;
     float _sharp;
     int _mode;
+    // Experimental frame generation (framegen.h): while a paced game is in front, each new frame first shows the
+    // generated frame between it and the last one, then itself half a frame interval later.
+    PUFrameGen* _fg;
+    BOOL _fgHave;                // the last frame went into _fg too
+    BOOL _fgBusy;                // a generated frame is being made
+    uint64_t _fgRealGen;         // _gen of the last real frame shown after its delay (a later generated one is dropped)
+    int _fgFails;
+    double _lastT, _gap;         // CACurrentMediaTime of the last frame; gap before this one
+    uint64_t _gen;               // bumped per frame: a deferred present of an older frame is dropped
+    int _fgShown, _fgFrames;     // run.log line every 5 s while on: generated frames shown / frames of the paced game
+    double _fgLogT;
+}
+
+extern "C" uint64_t purplish_paced_present_age_ns();   // gfx/clcd.cpp
+
+// PURPLISH_FRAMEGEN=1 (Settings > Graphics > 120 Hz > Frame Generation), read once a second: env changes apply
+// at the next iOS start in the app, but the upscaler lives on.
+static bool framegenWanted() {
+    static double next = 0;
+    static bool on = false;
+    double t = CACurrentMediaTime();
+    if (t >= next) {
+        next = t + 1;
+        const char* e = getenv("PURPLISH_FRAMEGEN");
+        on = e && atoi(e) != 0;
+    }
+    return on;
 }
 
 static id<MTLRenderPipelineState> makePipe(id<MTLDevice> dev, id<MTLLibrary> lib, NSString* fs, MTLPixelFormat pf) {
@@ -183,7 +212,7 @@ static id<MTLRenderPipelineState> makePipe(id<MTLDevice> dev, id<MTLLibrary> lib
     u->_dev = dev;
     u->_q = [dev newCommandQueue];
     u->_cur = -1;
-    u->_inflight = dispatch_semaphore_create(kRing);
+    u->_inflight = dispatch_semaphore_create(kInflight);
     u->_mode = g_mode;
     u->_sharp = exp2f(-g_stops);
     CAMetalLayer* ml = [CAMetalLayer layer];
@@ -223,8 +252,21 @@ static id<MTLRenderPipelineState> makePipe(id<MTLDevice> dev, id<MTLLibrary> lib
 }
 
 - (BOOL)draw:(const uint32_t*)px width:(int)w height:(int)h {
-    // Wait for a free ring slot (at most kRing frames in flight; FIFO, so the oldest slot is free once we get one).
+    // Wait for a free ring slot (at most kInflight command buffers in flight, each reading the newest two slots at
+    // most, so the slot written next is never read).
     if (dispatch_semaphore_wait(_inflight, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC))) return NO;
+    const double now = CACurrentMediaTime();
+    _gap = _lastT > 0 ? now - _lastT : 1;
+    _lastT = now;
+    _gen++;
+    // Frame generation: wanted, and a paced game (60 Hz GL app under 120 Hz) presented in the last 100 ms.
+    const bool gen = framegenWanted() && purplish_paced_present_age_ns() < 100000000ull && _fgFails < 30;
+    if (gen && (!_fg || _fg.width != w || _fg.height != h)) {
+        _fg = [PUFrameGen makeWithDevice:_dev width:w height:h slots:kRing];   // model loads in the background
+        _fgHave = NO;
+        if (!_fg) _fgFails = 30;   // unsupported: stop trying
+    }
+    const int prev = _cur;
     int slot = (_cur + 1) % kRing;
     if (!_tex[slot] || w != _w || h != _h) {
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -238,12 +280,64 @@ static id<MTLRenderPipelineState> makePipe(id<MTLDevice> dev, id<MTLLibrary> lib
     }
     [_tex[slot] replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:(NSUInteger)w * 4];
     _cur = slot;
-    return [self encodeHolding];
+    if (!gen || !_fg || prev < 0 || !_tex[prev]) {
+        _fgHave = NO;
+        return [self encodeHolding];
+    }
+    // Every frame of the paced game goes into the generator's YUV slots; the generated frame is made only when the
+    // last frame went in too, the model is free, and the gap fits a 30-90 fps game frame.
+    id<MTLCommandBuffer> cb = [_q commandBuffer];
+    [_fg encodeIngest:cb tex:_tex[slot] slot:slot];
+    const BOOL make = _fgHave && _fg.ready && !_fgBusy && _gap >= 0.011 && _gap <= 0.034;
+    _fgHave = YES;
+    _fgFrames++;
+    if (now - _fgLogT >= 5) {
+        if (_fgLogT > 0)
+            fprintf(stderr, "[framegen] %dx%d: %d of %d frames got a generated frame before them\n", w, h, _fgShown, _fgFrames);
+        _fgLogT = now; _fgShown = 0; _fgFrames = 0;
+    }
+    if (!make) return [self encodeHolding:cb src:_tex[_cur] srgb:_srgb[_cur]];
+    // Generated frame as soon as the model has it, the real frame half a gap after it arrived: at most ~8 ms later
+    // than without frame generation. A generated frame that comes after that point is dropped.
+    _fgBusy = YES;
+    const uint64_t g = _gen;
+    const int pv = prev;
+    const double due = now + _gap * 0.5;
+    __weak PUUpscaler* ws = self;
+    PUFrameGen* fg = _fg;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [fg interpolatePrev:pv cur:slot done:^(id<MTLTexture> out) {
+                PUUpscaler* s = ws;
+                if (!s) return;
+                s->_fgBusy = NO;
+                if (!out) { if (++s->_fgFails == 30) NSLog(@"[framegen] off: interpolation keeps failing"); return; }
+                s->_fgFails = 0;
+                if (s->_gen != g || s->_fgRealGen == g || CACurrentMediaTime() > due - 0.002) return;
+                if (dispatch_semaphore_wait(s->_inflight, DISPATCH_TIME_NOW)) return;
+                if ([s encodeHolding:nil src:out srgb:[out newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB]])
+                    s->_fgShown++;
+            }];
+        });
+    }];
+    [cb commit];
+    dispatch_semaphore_signal(_inflight);   // nothing presented now
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_gap * 0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        PUUpscaler* s = ws;
+        if (!s || s->_gen != g) return;
+        s->_fgRealGen = g;
+        [s encode];
+    });
+    return YES;
 }
 
 - (BOOL)encode {
     if (dispatch_semaphore_wait(_inflight, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC))) return NO;
     return [self encodeHolding];
+}
+
+- (BOOL)encodeHolding {
+    return [self encodeHolding:nil src:_cur >= 0 ? _tex[_cur] : nil srgb:_cur >= 0 ? _srgb[_cur] : nil];
 }
 
 static void pass(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPipelineState> pipe, id<MTLTexture> src,
@@ -260,14 +354,19 @@ static void pass(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPip
     [enc endEncoding];
 }
 
-// Caller holds one _inflight count; released when the GPU is done (or now, on failure).
-- (BOOL)encodeHolding {
+// Caller holds one _inflight count; released when the GPU is done (or now, on failure). cb: work already encoded
+// (frame generation) that this present follows, or nil.
+- (BOOL)encodeHolding:(id<MTLCommandBuffer>)cb src:(id<MTLTexture>)src srgb:(id<MTLTexture>)srgb {
     CGSize ds = _ml.drawableSize;
-    id<CAMetalDrawable> d = (_cur >= 0 && ds.width >= 1 && ds.height >= 1) ? [_ml nextDrawable] : nil;
-    if (!d) { dispatch_semaphore_signal(_inflight); return NO; }
+    id<CAMetalDrawable> d = (src && ds.width >= 1 && ds.height >= 1) ? [_ml nextDrawable] : nil;
+    if (!d) {
+        if (cb) [cb commit];   // keep the frame generator's history work
+        dispatch_semaphore_signal(_inflight);
+        return NO;
+    }
     int dw = (int)d.texture.width, dh = (int)d.texture.height;
     PUUniforms un = { { (float)_w, (float)_h }, { (float)dw, (float)dh }, _sharp };
-    id<MTLCommandBuffer> cb = [_q commandBuffer];
+    if (!cb) cb = [_q commandBuffer];
     if (_mode == 1 && (dw > _w * 1.02 || dh > _h * 1.02)) {
         if (!_mid || (int)_mid.width != dw || (int)_mid.height != dh) {
             // One target for all frames in flight: the queue runs command buffers in order and Metal tracks the hazard.
@@ -277,11 +376,11 @@ static void pass(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPip
             td.storageMode = MTLStorageModePrivate;
             _mid = [_dev newTextureWithDescriptor:td];
         }
-        pass(cb, _mid, _easu, _tex[_cur], un);
+        pass(cb, _mid, _easu, src, un);
         pass(cb, d.texture, _rcas, _mid, un);
     } else {
         _mid = nil;
-        pass(cb, d.texture, _lin, _srgb[_cur], un);
+        pass(cb, d.texture, _lin, srgb, un);
     }
     dispatch_semaphore_t sem = _inflight;
     [cb addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(sem); }];

@@ -61,6 +61,7 @@
 #include <unordered_map>
 #ifdef IOS_USER_GLES
 #include "gles/gles_host.h"
+#include "kern/timerq.h"
 #endif
 
 static void usage() {
@@ -225,6 +226,39 @@ static void gles_where(FILE* f) {
         fp = next;
     }
 }
+// Experimental 120 Hz (set in main): App Store apps get 60 Hz. vsync_cap_hz says which; the
+// vsync loops (gfx::set_vsync_cap) and gles_service's present pacing both use it.
+static std::atomic<bool> g_vsync_caps{false};
+static std::string g_vsync_match;   // PURPLISH_VSYNC_APP_MATCH (test switch), written before g_vsync_caps is set
+static int vsync_cap_hz(const std::string& exe) {
+    bool app = exe.find("/var/mobile/Applications/") != std::string::npos ||
+               (!g_vsync_match.empty() && exe.find(g_vsync_match) != std::string::npos);
+    return app ? 60 : 0;
+}
+// Present pacing: a capped task's GL presents (GLES_OP_PRESENT / _SURFACE) at most once per 1/60 s. Games that
+// loop on their own thread or an NSTimer never arm vsync (Doodle Jump): at 120 Hz compositing they would present,
+// and step, 120 times a second. Waits before the call, outside the app gate.
+static void gles_pace(kern::Task* t, uint32_t rt, mem::GuestMem& m) {
+    int hz = t->pace_hz.load(std::memory_order_relaxed);
+    if (hz < 0) {
+        hz = vsync_cap_hz(t->exe);
+        t->pace_hz.store(hz, std::memory_order_relaxed);
+        if (hz) fprintf(stderr, "[vsync] %d %s: GL presents paced to %d Hz\n", t->pid, t->exe.c_str(), hz);
+    }
+    if (!hz) return;
+    uint32_t w[2];
+    if (gles_rw(&m, rt, w, sizeof w, false) != 0 || w[0] != gles::kCallGles || (w[1] != 0x1000 && w[1] != 0x1001)) return;
+    const uint64_t period = 1000000000ull / (uint64_t)hz;
+    uint64_t now = kern::timerq::steady_ns(), due = t->pace_due_ns.load(std::memory_order_relaxed);
+    if (due && now < due) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(due - now));
+        now = due;
+    }
+    const uint64_t base = due && now - due < period ? due : now;   // on schedule: keep the grid; late: restart it
+    t->pace_due_ns.store(base + period, std::memory_order_relaxed);
+    gfx::note_paced_present();
+}
+
 static void gles_service(mem::GuestMem& m, uint32_t rt) {
     if (!gles_trace_where) gles_trace_where = gles_where;
     gles::GuestMemory gm;
@@ -233,6 +267,8 @@ static void gles_service(mem::GuestMem& m, uint32_t rt) {
     gm.translate = gles_translate;
     // Debug: dump_task shows a thread here (or blocked on the app-inactive gate) as "gles" + its r7 chain.
     kern::Thread* th = kern::Kernel::current();
+    if (th && th->task && !th->task->gl_used.load(std::memory_order_relaxed)) th->task->gl_used.store(true, std::memory_order_relaxed);
+    if (th && th->task && g_vsync_caps.load(std::memory_order_relaxed)) gles_pace(th->task, rt, m);
     bool mark = th && th->cpu && th->in_sys.load() == 0;
     if (mark) {
         th->sys_pc = th->cpu->reg(15); th->sys_lr = th->cpu->reg(14); th->sys_r7 = th->cpu->reg(7);
@@ -736,6 +772,22 @@ int main(int argc, char** argv) {
     vfs.overlay = overlay;
 
     kern::Kernel k(vfs, profile::os().table(), trace);
+    // Experimental 120 Hz: App Store apps
+    // (/var/mobile/Applications) that draw with GL get 60 Hz vsync, so games that step once per frame keep their
+    // speed; backboardd, SpringBoard, stock and UIKit-only apps stay at 120. Test switch: PURPLISH_VSYNC_APP_MATCH=
+    // <text> also caps GL users whose executable path holds it. The guard clears the hook before `k` goes away.
+    // GL presents of the same apps are paced too (gles_pace).
+    struct VsyncCapGuard { ~VsyncCapGuard() { g_vsync_caps = false; gfx::set_vsync_cap(nullptr); } } vsync_cap_guard;
+    g_vsync_caps = false;
+    if (vsync_hz > 60) {
+        g_vsync_match = getenv("PURPLISH_VSYNC_APP_MATCH") ?: "";
+        g_vsync_caps = true;
+        gfx::set_vsync_cap([&k](int pid) -> double {
+            std::lock_guard<std::mutex> g(k.ipc.mu);
+            kern::Task* t = k.find_task(pid);
+            return t && t->gl_used.load(std::memory_order_relaxed) ? vsync_cap_hz(t->exe) : 0;
+        });
+    }
     // Persistent JIT block cache (cpu/jit_pcache.cpp), A32 and A64: load it, or record system code into it.
     // Each boot: an iOS restart in the app may have turned it off or reset it.
     if (const char* pc = getenv("IOSUSER_JIT_PCACHE"); !(pc && *pc)) cpu::jit_pcache_init("");
@@ -1121,36 +1173,9 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             frame(hid::Phase::Ended, steps);
         };
-        // Experimental 120 Hz, system UI only (PURPLISH_VSYNC_SYSTEM_ONLY, default 1): 60 Hz while an installed
-        // app (/var/mobile/Applications) is in front, i.e. running, not pid_suspended and not PRIO_DARWIN_BG (what
-        // backboardd sets on an app it sends to the background). 0 = 120 always. Test switch:
-        // PURPLISH_VSYNC_APP_MATCH=<text> also counts executables whose path holds it (e.g. MobileNotes.app).
-        const int vsync_sysonly = [] { const char* e = getenv("PURPLISH_VSYNC_SYSTEM_ONLY"); return e ? atoi(e) : 1; }();
-        const char* vsync_match = getenv("PURPLISH_VSYNC_APP_MATCH");
-        unsigned vsyncTick = 0;
-        std::string vsyncFront;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             double t = since_start();
-            if (vsync_hz > 60 && vsync_sysonly && ++vsyncTick % 12 == 0) {   // every ~0.25 s
-                std::string front;
-                {
-                    std::lock_guard<std::mutex> g(k.ipc.mu);
-                    for (auto& tp : k.tasks) {
-                        if (tp->zombie || tp->exiting || tp->pid_suspended || tp->darwin_bg) continue;
-                        const std::string& e = tp->exe;
-                        bool app = e.find("/var/mobile/Applications/") != std::string::npos;
-                        if (!app && vsync_match && *vsync_match) app = e.find(vsync_match) != std::string::npos;
-                        if (app) { front = e; break; }
-                    }
-                }
-                if (front != vsyncFront) {
-                    vsyncFront = front;
-                    gfx::set_vsync_hz(front.empty() ? vsync_hz : 60);
-                    if (front.empty()) fprintf(stderr, "[vsync] %.0f Hz: system UI\n", vsync_hz);
-                    else fprintf(stderr, "[vsync] 60 Hz: app in front: %s\n", front.c_str());
-                }
-            }
             if (motion_sensors() && ++intervalTick % 25 == 1) {   // guest ReportInterval -> hid (0.5 s poll)
                 std::lock_guard<std::mutex> g(k.ipc.mu);
                 std::vector<kern::iokit::Entry*> st{k.registry->root()};

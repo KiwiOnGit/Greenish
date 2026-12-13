@@ -1,5 +1,7 @@
 // AppleCLCD user client (IOMobileFramebuffer.framework). CONTRACTS.md has the table and the swap block.
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -20,6 +22,7 @@
 #include "profile/profile.h"
 
 namespace gfx {
+double vsync_cap_for(int pid);   // below: set_vsync_cap
 namespace {
 
 struct ClcdClient : UserClient {
@@ -37,6 +40,7 @@ struct ClcdClient : UserClient {
         uint64_t cb = 0, refcon = 0;  // guest callback + refcon from selector 9 (0 = disarmed); >= 4 GB: 64-bit client
         uint64_t count = 0;
         uint64_t tickSeq = 0, tickNs = 0;  // host display-link ticks (purplish_host_vsync), steady ns
+        uint64_t tickNo = 0;               // process-wide number of the last host tick (capped clients take every Nth)
         char who[64] = "?";                // pid.exe of the thread that armed vsync (perf [vsync] lines)
         std::function<void(uint32_t, int32_t, const void*, size_t)> send;  // copy of host->send_async
     };
@@ -144,6 +148,7 @@ struct ClcdClient : UserClient {
         std::vector<std::weak_ptr<VState>> vs;
     };
     static TickReg& tickReg() { static TickReg* r = new TickReg; return *r; }   // never destroyed (exit races)
+    static inline uint64_t g_tickNo = 0;   // host ticks so far (under TickReg::mu): one phase for every capped client
     static void registerTicks(const std::shared_ptr<VState>& v) {
         std::lock_guard<std::mutex> lk(tickReg().mu);
         tickReg().vs.push_back(v);
@@ -152,6 +157,7 @@ struct ClcdClient : UserClient {
     static void hostTick(uint64_t ts_ns) {
         TickReg& r = tickReg();
         std::lock_guard<std::mutex> lk(r.mu);
+        const uint64_t no = ++g_tickNo;
         for (size_t i = 0; i < r.vs.size();) {
             auto v = r.vs[i].lock();
             if (!v) { r.vs[i] = r.vs.back(); r.vs.pop_back(); continue; }
@@ -159,6 +165,7 @@ struct ClcdClient : UserClient {
                 std::lock_guard<std::mutex> vl(v->mu);
                 v->tickSeq++;
                 v->tickNs = ts_ns;
+                v->tickNo = no;
             }
             v->cv.notify_all();
             i++;
@@ -171,7 +178,14 @@ struct ClcdClient : UserClient {
     static void vsyncLoop(std::shared_ptr<VState> v, std::shared_ptr<Gfx> g) {
         kern::qos::host_thread_ui("vsync");   // R5b: host-only thread, raised from the start when PURPLISH_QOS_RAISE is on
         using clk = std::chrono::steady_clock;
-        double hz = vsync_hz();
+        // hz: this client's rate = the panel rate (vsync_hz) or its cap (set_vsync_cap, rechecked every 0.25 s).
+        // div: a capped client takes every div-th host tick.
+        const int pid = atoi(v->who);   // "pid.exe"
+        double cap = vsync_cap_for(pid);
+        auto capNext = clk::now() + std::chrono::milliseconds(250);
+        auto rate = [&] { double p = vsync_hz(); return cap > 0 && cap < p ? cap : p; };
+        double hz = rate();
+        uint64_t div = 1;
         auto period = std::chrono::nanoseconds((int64_t)(1e9 / hz));
         const bool ext = hostVsyncOn(), stamp = vsyncStampOn();
         if (ext) registerTicks(v);
@@ -186,8 +200,16 @@ struct ClcdClient : UserClient {
         std::unique_lock<std::mutex> lk(v->mu);
         uint64_t seen = v->tickSeq;
         while (!v->stop) {
-            if (double h = vsync_hz(); h != hz) {   // rate changed (experimental 120 Hz): new period from now
+            if (clk::now() >= capNext) {
+                lk.unlock();
+                cap = vsync_cap_for(pid);   // takes the kernel lock: never under v->mu
+                lk.lock();
+                capNext = clk::now() + std::chrono::milliseconds(250);
+            }
+            if (double h = rate(); h != hz) {   // rate changed (experimental 120 Hz): new period from now
                 hz = h;
+                div = std::max<uint64_t>(1, (uint64_t)(vsync_hz() / hz + 0.5));
+                if (cap > 0) fprintf(stderr, "[vsync] %s: %.0f Hz\n", v->who, hz);
                 period = std::chrono::nanoseconds((int64_t)(1e9 / hz));
                 next = clk::now() + period;
             }
@@ -202,6 +224,7 @@ struct ClcdClient : UserClient {
                 seen = v->tickSeq;
                 due = v->tickNs;
                 next = clk::now() + period * 5 / 2;
+                if (div > 1 && v->tickNo % div) continue;   // capped: not this one
             } else {
                 if (v->cv.wait_until(lk, next) != std::cv_status::timeout) continue;  // state changed / tick: re-check
                 due = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
@@ -280,11 +303,12 @@ struct ClcdClient : UserClient {
                 vs->cb = sIn[0];
                 vs->refcon = sIn[1];
 #ifdef __APPLE__
-                if (perf::on) {   // host thread name pid.exe.tid -> pid.exe
+                {   // host thread name pid.exe.tid -> pid.exe (perf [vsync] lines, arm log below)
                     pthread_getname_np(pthread_self(), vs->who, sizeof vs->who);
                     if (char* dot = strrchr(vs->who, '.')) *dot = 0;
                 }
 #endif
+                if (vs->cb && !vs->running) fprintf(stderr, "[vsync] client armed: %s\n", vs->who);
                 if (host && host->send_async) vs->send = host->send_async;
                 if (vs->cb && !vs->running) {
                     vs->running = true;
@@ -339,8 +363,14 @@ std::unique_ptr<UserClient> makeClcdClient(std::shared_ptr<Gfx> g) {
 }
 
 static std::atomic<double> g_vsyncHz{60.0};
+static std::mutex g_capMu;
+static std::function<double(int)> g_capFn;
+void set_vsync_cap(std::function<double(int pid)> fn) { std::lock_guard<std::mutex> l(g_capMu); g_capFn = std::move(fn); }
+double vsync_cap_for(int pid) { std::lock_guard<std::mutex> l(g_capMu); return g_capFn && pid > 0 ? g_capFn(pid) : 0; }
 void set_vsync_hz(double hz) { g_vsyncHz.store(hz, std::memory_order_relaxed); }
 double vsync_hz() { return g_vsyncHz.load(std::memory_order_relaxed); }
+static std::atomic<uint64_t> g_pacedNs{0};
+void note_paced_present() { g_pacedNs.store(kern::timerq::steady_ns(), std::memory_order_relaxed); }
 
 }  // namespace gfx
 
@@ -351,3 +381,10 @@ extern "C" void purplish_host_vsync(uint64_t ts_ns) { gfx::ClcdClient::hostTick(
 // Host display link (host/display_ios.mm): the rate to run at now.
 extern "C" double purplish_vsync_hz() { return gfx::vsync_hz(); }
 #endif
+
+// Experimental frame generation (host/upscale.mm): ns since a paced game (main.cpp gles_pace) last presented,
+// on the steady clock; UINT64_MAX if none ever did.
+extern "C" uint64_t purplish_paced_present_age_ns() {
+    uint64_t t = gfx::g_pacedNs.load(std::memory_order_relaxed);
+    return t ? kern::timerq::steady_ns() - t : UINT64_MAX;
+}

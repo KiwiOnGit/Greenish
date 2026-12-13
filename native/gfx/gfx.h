@@ -104,10 +104,16 @@ struct Config {
 };
 
 // State shared by every display client in the process (all tasks): the surface table, the screen.
-// Guest panel rate now (Hz). Starts at Config::vsyncHz; the experimental 120 Hz mode drops it to 60 while an
-// installed app is in front (main.cpp). The vsync loop and the iPhone display link follow it. One per process.
+// Guest panel rate now (Hz). Starts at Config::vsyncHz (experimental 120 Hz, main.cpp). The vsync loops and the
+// iPhone display link follow it. One per process.
 void set_vsync_hz(double hz);
 double vsync_hz();
+// Per-process cap (experimental 120 Hz): pid of the client that armed vsync -> its rate cap in
+// Hz, 0 = none. A capped client gets every 2nd host tick at 120 (same phase for all), so App Store games that
+// step once per frame keep their speed while backboardd and the rest stay at 120. nullptr = no caps.
+void set_vsync_cap(std::function<double(int pid)> fn);
+// A paced (capped) game just presented a GL frame (main.cpp gles_pace): frame generation follows it.
+void note_paced_present();
 
 class Gfx {
 public:

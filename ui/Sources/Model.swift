@@ -252,12 +252,12 @@ final class EmuModel: ObservableObject {
             if hz120 { setenv("PURPLISH_VSYNC_HZ", "120", 1) } else { unsetenv("PURPLISH_VSYNC_HZ") }
         }
     }
-    /// 120 Hz > System UI Only (default on): 60 Hz while an App Store app is in front (PURPLISH_VSYNC_SYSTEM_ONLY,
-    /// native/main.cpp). Applies from the next iOS start.
-    @Published var hz120SystemOnly: Bool {
+    /// 120 Hz > Frame Generation (experimental, off): VideoToolbox makes a frame between each two frames of a game
+    /// held to 60 Hz (PURPLISH_FRAMEGEN, native/host/framegen.mm). Applies within a second.
+    @Published var hz120FrameGen: Bool {
         didSet {
-            writeEnv("PURPLISH_VSYNC_SYSTEM_ONLY", hz120SystemOnly ? nil : "0")
-            if hz120SystemOnly { unsetenv("PURPLISH_VSYNC_SYSTEM_ONLY") } else { setenv("PURPLISH_VSYNC_SYSTEM_ONLY", "0", 1) }
+            writeEnv("PURPLISH_FRAMEGEN", hz120FrameGen ? "1" : nil)
+            if hz120FrameGen { setenv("PURPLISH_FRAMEGEN", "1", 1) } else { unsetenv("PURPLISH_FRAMEGEN") }
         }
     }
     /// Settings > Graphics > Show FPS (debug, off by default): GL and screen frame rates over the phone. Saved in
@@ -534,7 +534,7 @@ final class EmuModel: ObservableObject {
         let env = EmuModel.readEnv(envURL)
         perfLog = (Int(env["PURPLISH_PERF"] ?? "0") ?? 0) != 0
         hz120 = env["PURPLISH_VSYNC_HZ"] == "120"
-        hz120SystemOnly = env["PURPLISH_VSYNC_SYSTEM_ONLY"] != "0"
+        hz120FrameGen = env["PURPLISH_FRAMEGEN"] == "1"
         jitCacheMB = Int(env["PURPLISH_POOL_MB"] ?? "") ?? 0
         precompileDefault = UserDefaults.standard.bool(forKey: "pcacheDefault")
         precompileOverride = UserDefaults.standard.dictionary(forKey: "pcacheOverride") as? [String: Bool] ?? [:]

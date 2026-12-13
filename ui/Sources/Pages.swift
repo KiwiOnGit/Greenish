@@ -660,12 +660,12 @@ struct GraphicsPage: View {
                 Toggle("Show FPS", isOn: $m.showFPS)
             }
             Section {
-                Toggle("120 Hz", isOn: $m.hz120)
+                Toggle("120Hz Refresh", isOn: $m.hz120)
                 if m.hz120 {
-                    Toggle(isOn: $m.hz120SystemOnly) {
+                    Toggle(isOn: $m.hz120FrameGen) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("System UI Only")
-                            Text("App Store apps run at 60 Hz").font(.caption).foregroundStyle(.secondary)
+                            Text("Frame Generation")
+                            Text("Games held to 60 Hz shown at 120 Hz").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
