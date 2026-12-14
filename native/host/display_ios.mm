@@ -199,9 +199,22 @@ public:
     }
     uint64_t framesPresented() const override { return frames; }
     uint64_t framesShown() const override { return shown; }
+    void motionWanted(int sensor, uint32_t us) override;
 };
 
 static DisplayImpl* g_display = nullptr;
+
+// Starts/stops one CoreMotion sensor (main queue); set up with the motion feed in Display::create. Nil when
+// motion is off (PURPLISH_MOTION=0).
+static void (^g_motionApply)(int sensor, uint32_t us) = nil;
+void DisplayImpl::motionWanted(int sensor, uint32_t us) {
+    // Polled every 0.5 s by main.cpp: act only on a change. Kept across displays (device switch), as the sensors are.
+    static std::atomic<uint32_t> last[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    if (sensor < 0 || sensor > 2 || last[sensor].exchange(us) == us) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_motionApply) g_motionApply(sensor, us);
+    });
+}
 
 std::unique_ptr<Display> Display::create(int width, int height, const std::string&, DisplayCallbacks cb, bool headless) {
     auto d = std::make_unique<DisplayImpl>(width, height, std::move(cb), headless);
@@ -289,49 +302,63 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
             static CMMotionManager* mm = [CMMotionManager new];
             static NSOperationQueue* q = [NSOperationQueue new];
             q.maxConcurrentOperationCount = 1;
-            mm.accelerometerUpdateInterval = 0.01;
-            mm.gyroUpdateInterval = 0.01;
-            if (mm.accelerometerAvailable)
-                [mm startAccelerometerUpdatesToQueue:q withHandler:^(CMAccelerometerData* a, NSError*) {
-                    if (!a) return;
-                    MotionSample m;
-                    m.hasAccel = true;
-                    m.ax = (float)a.acceleration.x, m.ay = (float)a.acceleration.y, m.az = (float)a.acceleration.z;
-                    motion(m);
-                }];
-            if (mm.gyroAvailable)
-                [mm startGyroUpdatesToQueue:q withHandler:^(CMGyroData* g, NSError*) {
-                    if (!g) return;
-                    MotionSample m;
-                    m.hasGyro = true;
-                    m.gx = (float)g.rotationRate.x, m.gy = (float)g.rotationRate.y, m.gz = (float)g.rotationRate.z;
-                    motion(m);
-                }];
-            // Magnetometer -> guest compass (locationd computes the heading). CoreMotion's calibrated field
-            // (device motion, host hard-iron bias removed) once it has one, else the raw magnetometer: the guest's
-            // own calibrator then has to learn the host's bias (figure-eight motion).
-            if (mm.magnetometerAvailable) {
-                mm.magnetometerUpdateInterval = 0.02;
-                [mm startMagnetometerUpdates];
-                mm.deviceMotionUpdateInterval = 0.02;
-                [mm startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryCorrectedZVertical toQueue:q
-                                                    withHandler:^(CMDeviceMotion* dm, NSError*) {
-                    MotionSample m;
-                    CMCalibratedMagneticField f = dm ? dm.magneticField : CMCalibratedMagneticField{};
-                    if (dm && f.accuracy != CMMagneticFieldCalibrationAccuracyUncalibrated) {
-                        m.mx = (float)f.field.x, m.my = (float)f.field.y, m.mz = (float)f.field.z;
-                    } else if (CMMagnetometerData* r = mm.magnetometerData) {
-                        m.mx = (float)r.magneticField.x, m.my = (float)r.magneticField.y, m.mz = (float)r.magneticField.z;
-                    } else {
-                        return;
-                    }
-                    m.hasMag = true;
-                    motion(m);
-                }];
-            }
-            fprintf(stderr, "[host] motion: accelerometer %s, gyro %s (100 Hz), magnetometer %s (50 Hz)\n",
-                    mm.accelerometerAvailable ? "on" : "absent", mm.gyroAvailable ? "on" : "absent",
-                    mm.magnetometerAvailable ? "on" : "absent");
+            // Each sensor runs only while the guest wants it (its ReportInterval, main.cpp -> motionWanted), at that
+            // rate: at the Home screen iOS 6 asks for no gyro or compass and for the accelerometer at 10 Hz half the
+            // time, so the old always-on 100 + 100 + 50 Hz feed woke the app ~250 times a second for samples hid.cpp
+            // then dropped. Floors: 100 Hz accelerometer and gyro, 50 Hz compass (the rates the feed used to run at).
+            g_motionApply = ^(int sensor, uint32_t us) {
+                if (sensor == 0 && mm.accelerometerAvailable) {
+                    if (!us) { [mm stopAccelerometerUpdates]; return; }
+                    mm.accelerometerUpdateInterval = std::max<uint32_t>(us, 10000) / 1e6;
+                    if (!mm.accelerometerActive)
+                        [mm startAccelerometerUpdatesToQueue:q withHandler:^(CMAccelerometerData* a, NSError*) {
+                            if (!a) return;
+                            MotionSample m;
+                            m.hasAccel = true;
+                            m.ax = (float)a.acceleration.x, m.ay = (float)a.acceleration.y, m.az = (float)a.acceleration.z;
+                            motion(m);
+                        }];
+                } else if (sensor == 1 && mm.gyroAvailable) {
+                    if (!us) { [mm stopGyroUpdates]; return; }
+                    mm.gyroUpdateInterval = std::max<uint32_t>(us, 10000) / 1e6;
+                    if (!mm.gyroActive)
+                        [mm startGyroUpdatesToQueue:q withHandler:^(CMGyroData* g, NSError*) {
+                            if (!g) return;
+                            MotionSample m;
+                            m.hasGyro = true;
+                            m.gx = (float)g.rotationRate.x, m.gy = (float)g.rotationRate.y, m.gz = (float)g.rotationRate.z;
+                            motion(m);
+                        }];
+                } else if (sensor == 2 && mm.magnetometerAvailable) {
+                    // Magnetometer -> guest compass (locationd computes the heading). CoreMotion's calibrated field
+                    // (device motion, host hard-iron bias removed) once it has one, else the raw magnetometer: the
+                    // guest's own calibrator then has to learn the host's bias (figure-eight motion).
+                    if (!us) { [mm stopDeviceMotionUpdates]; [mm stopMagnetometerUpdates]; return; }
+                    double iv = std::max<uint32_t>(us, 20000) / 1e6;
+                    mm.magnetometerUpdateInterval = iv;
+                    mm.deviceMotionUpdateInterval = iv;
+                    if (!mm.magnetometerActive) [mm startMagnetometerUpdates];
+                    if (!mm.deviceMotionActive)
+                        [mm startDeviceMotionUpdatesUsingReferenceFrame:CMAttitudeReferenceFrameXArbitraryCorrectedZVertical toQueue:q
+                                                            withHandler:^(CMDeviceMotion* dm, NSError*) {
+                            MotionSample m;
+                            CMCalibratedMagneticField f = dm ? dm.magneticField : CMCalibratedMagneticField{};
+                            if (dm && f.accuracy != CMMagneticFieldCalibrationAccuracyUncalibrated) {
+                                m.mx = (float)f.field.x, m.my = (float)f.field.y, m.mz = (float)f.field.z;
+                            } else if (CMMagnetometerData* r = mm.magnetometerData) {
+                                m.mx = (float)r.magneticField.x, m.my = (float)r.magneticField.y, m.mz = (float)r.magneticField.z;
+                            } else {
+                                return;
+                            }
+                            m.hasMag = true;
+                            motion(m);
+                        }];
+                }
+                if (getenv("PURPLISH_MOTION_TRACE")) fprintf(stderr, "[host] motion: sensor %d interval %u us\n", sensor, us);
+            };
+            fprintf(stderr, "[host] motion: accelerometer %s, gyro %s, magnetometer %s (on demand: run while the guest asks)\n",
+                    mm.accelerometerAvailable ? "present" : "absent", mm.gyroAvailable ? "present" : "absent",
+                    mm.magnetometerAvailable ? "present" : "absent");
         });
     }
     // Device battery -> guest IOPMPowerSource (status bar level and charging bolt). The Simulator

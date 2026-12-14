@@ -64,6 +64,9 @@ public:
     // Copy of the latest frame (width*height words, as present() takes them). Any thread. False when this
     // display keeps no copy (host apps); the embedding API (host/api.h) needs it.
     virtual bool latestFrame(std::vector<uint32_t>& out) { return false; }
+    // The guest's sensor report interval (its HID services' ReportInterval; 0 = nobody listening). The iPhone app
+    // runs each CoreMotion sensor only while the guest wants it, at that rate. sensor: 0 accel, 1 gyro, 2 compass.
+    virtual void motionWanted(int sensor, uint32_t us) {}
 };
 
 // Host apps (iPhone, Mac): CoreLocation -> gps::set_fix (host/location.mm).

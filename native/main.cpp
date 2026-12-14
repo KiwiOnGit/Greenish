@@ -1186,8 +1186,10 @@ int main(int argc, char** argv) {
                     bool acc = e->name == hid::kAccelClass, gyr = e->name == hid::kGyroClass, mag = e->name == hid::kCompassClass;
                     if (!acc && !gyr && !mag) continue;
                     const kern::iokit::Value* v = e->props.get("ReportInterval");
-                    hidDev->setReportInterval(gyr ? hid::Sensor::Gyro : mag ? hid::Sensor::Compass : hid::Sensor::Accel,
-                                              v && v->kind == kern::iokit::Value::Number ? (uint32_t)v->num : 0);
+                    hid::Sensor s = gyr ? hid::Sensor::Gyro : mag ? hid::Sensor::Compass : hid::Sensor::Accel;
+                    uint32_t us = v && v->kind == kern::iokit::Value::Number ? (uint32_t)v->num : 0;
+                    hidDev->setReportInterval(s, us);
+                    disp->motionWanted((int)s, us);   // iPhone app: run that CoreMotion sensor only while wanted
                 }
             }
             if (motionOn) {
