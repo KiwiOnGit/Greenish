@@ -29,15 +29,22 @@ for line in open(names_h):
         rows.append((m.group(1), int(m.group(3)), None if m.group(4) == 'NA' else int(m.group(4))))
 
 def sdk(name):
-    return subprocess.check_output(['xcrun', '--sdk', name, '--show-sdk-path'], text=True).strip()
+    try:
+        return subprocess.check_output(['xcrun', '--sdk', name, '--show-sdk-path'], text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return None
 
 hdrs = []
-es = os.path.join(sdk('iphoneos'), 'System/Library/Frameworks/OpenGLES.framework/Headers')
-for v in ('ES2', 'ES3', 'ES1'):
-    for f in ('gl.h', 'glext.h'):
-        hdrs.append(os.path.join(es, v, f))
-gl = os.path.join(sdk('macosx'), 'System/Library/Frameworks/OpenGL.framework/Headers')
-hdrs += [os.path.join(gl, 'gl.h'), os.path.join(gl, 'glext.h')]
+ios_sdk = sdk('iphoneos')
+if ios_sdk:
+    es = os.path.join(ios_sdk, 'System/Library/Frameworks/OpenGLES.framework/Headers')
+    for v in ('ES2', 'ES3', 'ES1'):
+        for f in ('gl.h', 'glext.h'):
+            hdrs.append(os.path.join(es, v, f))
+mac_sdk = sdk('macosx')
+if mac_sdk:
+    gl = os.path.join(mac_sdk, 'System/Library/Frameworks/OpenGL.framework/Headers')
+    hdrs += [os.path.join(gl, f) for f in ('gl3.h', 'gl3ext.h', 'gl.h', 'glext.h')]
 
 protos = {}
 pat = re.compile(r'(?:GL_API|extern)\s+([\w\s\*]+?)\s*(?:GL_APIENTRY\s+|APIENTRY\s+)?\b(gl[A-Z]\w*)\s*\(([^;{}()]*)\)[^;]*;')

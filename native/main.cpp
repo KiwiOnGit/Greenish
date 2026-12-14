@@ -620,7 +620,7 @@ int main(int argc, char** argv) {
         hidDev = hid::Hid::create(hc);
         // Also publishes CMHIDTouchscreen / CMHIDButtons, and on iOS 4+ CMHIDAccelerometer / CMHIDGyro
         // (motion events use each version's IOHIDEvent layout; iOS 3 has no gyro and stays without).
-        hid::registerUserClients(hidDev, motion_sensors(), profile::os().version[0] == '6');
+        hid::registerUserClients(hidDev, motion_sensors(), atoi(profile::os().version) >= 6);
     }
     // Networking (net/): en0 Wi-Fi over host sockets; seeds the overlay's network preferences and
     // publishes the Wi-Fi IOKit entries (before load_device_tree). --net off: lo0 only.

@@ -34,11 +34,17 @@ ___stack_chk_fail, ___stack_chk_guard, __dyld_get_image_header, __dyld_get_image
 __dyld_image_count, _access, _bzero, _calloc, _close, _dlclose, _dlopen, _dlsym, _free, _lseek, _memcpy, _memset, _mmap, \
 _open, _pthread_cond_signal, _pthread_cond_wait, _pthread_create, _pthread_getspecific, _pthread_key_create, \
 _pthread_mutex_lock, _pthread_mutex_unlock, _pthread_once, _pthread_setspecific, _strcmp, _syscall, _write" ""
-CC="xcrun --sdk iphoneos clang -target arm64-apple-ios7.0"
+if xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+    CC="xcrun --sdk iphoneos clang -target arm64-apple-ios7.0"
+    LD="xcrun --sdk iphoneos ld"
+else
+    CC="clang -target arm64-apple-ios7.0"
+    LD="ld"
+fi
 $CC -c -x objective-c -fno-objc-arc -fno-objc-msgsend-selector-stubs -Os -I"$GEN" -I"$HERE/../vendor" \
     -Wno-objc-root-class -D_FORTIFY_SOURCE=0 -Werror=implicit-function-declaration -Werror=void-pointer-to-int-cast \
     -o "$GEN/opengles-arm64.o" "$HERE/gles-public/opengles.c"
-xcrun --sdk iphoneos ld -arch arm64 -dylib -platform_version ios 7.0.0 7.0.0 -no_fixup_chains -no_data_const \
+$LD -arch arm64 -dylib -platform_version ios 7.0.0 7.0.0 -no_fixup_chains -no_data_const \
     -install_name /System/Library/Frameworks/OpenGLES.framework/OpenGLES -compatibility_version 1.0 -current_version 1.0 \
     -exported_symbols_list "$GEN/gles2x.exp" -o "$GEN/OpenGLES-arm64" "$GEN/opengles-arm64.o" \
     "$GEN/CoreFoundation.tbd" "$GEN/libobjc.tbd" "$GEN/Foundation.tbd" "$GEN/libSystem.tbd"

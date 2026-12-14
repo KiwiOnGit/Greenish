@@ -294,7 +294,7 @@ static std::atomic<bool> g_profile_changed{false};   // set by the UI; ends the 
 static bool g_profile_fixed = false;                 // under g_profile_mu: booting, the device can no longer change
 static std::string profile_name(void) {
     std::lock_guard<std::mutex> lk(g_profile_mu);
-    return g_profile.empty() ? env_or("PURPLISH_PROFILE", "ios6.1.3") : g_profile;
+    return g_profile.empty() ? env_or("PURPLISH_PROFILE", "ios8.0:n51ap") : g_profile;
 }
 extern "C" bool purplish_set_profile(const char* p) {
     if (!p || !ipsw::known_firmware(p)) return false;
@@ -634,7 +634,7 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     // The per-app fixes (appcompat.dylib) are iOS 6 only.
     set_app_compat_env(false);   // seed_app_compat turns it back on (iOS 6)
     std::string om = os_major();
-    if (om != "2"&& om != "3" && om != "4" && om != "5" && !is_ios6()) { LOG("iOS %s: app installs and app fixes are off (iOS 2-6 only for now)", om.c_str()); return false; }
+    if (om != "2" && om != "3" && om != "4" && om != "5" && !is_ios6() && om != "8") { LOG("iOS %s: app installs and app fixes are off", om.c_str()); return false; }
     if (is_ios6()) seed_app_compat(ov);
     // iPhone OS 1/2 (armv6): the armv6 builds (armv6fix.py).
     bool v6 = om == "1" || om == "2";
@@ -1150,6 +1150,14 @@ static void jailbreak_overlay_now(void) {
     g_jb_state = JB_DONE;
     LOG("Jailbroken in %.1f s: %llu files, %llu dirs, %llu symlinks (%llu skipped)", now_s() - t, (unsigned long long)r.files,
         (unsigned long long)r.dirs, (unsigned long long)r.symlinks, (unsigned long long)r.skipped);
+}
+
+extern "C" void greenish_trigger_control_center(void) {
+    if (g_boot_ov.empty()) return;
+    std::string dir = g_boot_ov + "/private/tmp";
+    mkdir(dir.c_str(), 0777);
+    int fd = open((dir + "/.greenish_cc").c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    if (fd >= 0) close(fd);
 }
 
 extern "C" void purplish_jailbreak(void) {

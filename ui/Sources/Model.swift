@@ -135,8 +135,10 @@ protocol EmulatorBackend: AnyObject {
     func frameCounts() -> (screen: UInt64, gl: UInt64)
     func packageDir(_ profile: String) -> URL?
     func deletePackage(_ profile: String, userOnly: Bool) -> Bool
+    func triggerControlCenter()
 }
 extension EmulatorBackend {
+    func triggerControlCenter() {}
     /// 3D phone: latest frame into `tex` (BGRA8, frameSize) if newer than `serial`. false: use frameImage().
     func frameToTexture(_ tex: MTLTexture, serial: inout UInt64) -> Bool { false }
     func frameSize() -> CGSize? { nil }
@@ -204,15 +206,31 @@ final class EmuModel: ObservableObject {
     @Published var rotation = 0
     static let rotateTime: TimeInterval = 0.45
     @Published var showPhone = false {
-        didSet { if showPhone && !oldValue && Phone3DController.available { displayMode = startView } }
+        didSet { if showPhone && !oldValue { displayMode = .adaptive } }
     }
-    /// The view a booted phone opens in (Settings > Graphics > Start In), for every device: Best Fit (default), Real
-    /// Size or Adaptive.
-    @Published var startView: DisplayMode = {
-        let v = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "startView") ?? "") ?? .fit
-        return v == .free ? .fit : v
-    }() {
-        didSet { UserDefaults.standard.set(startView.rawValue, forKey: "startView") }
+    /// Full-screen mode is the only display mode in Greenish.
+    @Published var startView: DisplayMode = .adaptive
+    /// Gesture bar actions: Home press, App Switcher (double-click Home), and Control Center.
+    func triggerHome() {
+        backend.button(.homePress, down: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
+            self?.backend.button(.homePress, down: false)
+        }
+    }
+    func triggerAppSwitcher() {
+        backend.button(.homePress, down: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.055) { [weak self] in
+            self?.backend.button(.homePress, down: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.085) { [weak self] in
+                self?.backend.button(.homePress, down: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.055) { [weak self] in
+                    self?.backend.button(.homePress, down: false)
+                }
+            }
+        }
+    }
+    func triggerControlCenter() {
+        backend.triggerControlCenter()
     }
     @Published var showSettings = false    // startup page as a sheet over the phone
     @Published var path: [Route] = []
@@ -338,76 +356,19 @@ final class EmuModel: ObservableObject {
         tick()
     }
     @Published var settingsChanged = false
-    /// Adaptive screen: the iOS screen fills the width, only the Home button below; off = iPhone 4 drawn at real size.
-    /// A UI choice, applies at once (UserDefaults, not purplish.env).
-    @Published var displayMode: DisplayMode = EmuModel.savedDisplayMode() {
-        didSet { UserDefaults.standard.set(displayMode.rawValue, forKey: "displayMode") }
-    }
-    /// The 2D adaptive layout (PhoneView). Also when the 3D model is missing from the bundle: then PhoneView draws
-    /// the phone for Real Size and Free too.
+    /// Full-screen mode only in Greenish (no 3D bezel).
+    @Published var displayMode: DisplayMode = .adaptive
     var adaptive: Bool {
-        get { displayMode == .adaptive }
-        set { displayMode = newValue ? .adaptive : .fit }
+        get { true }
+        set { _ = newValue }
     }
-    private static func savedDisplayMode() -> DisplayMode {
-        let d = UserDefaults.standard
-        if let s = d.string(forKey: "displayMode"), let m = DisplayMode(rawValue: s) { return m }
-        return d.bool(forKey: "adaptiveScreen") ? .adaptive : d.bool(forKey: "phone3D") ? .free : .fit   // older settings
-    }
-    /// Release order (picker left to right). The default device is `defaultProfile` (iPhone 4), not devices[0].
+    /// Greenish: iPhone 5s running iOS 8.0 full-screen at native device resolution (iPhone 17: 1206x2622 @3x).
     let devices = [
-        // iPhone (2007, a.k.a. iPhone 2G): iOS 1.0 and 3.0 (bring-up).
-        DeviceDef(id: "m68ap", name: "iPhone", os: "1.0", model: "iphone2g", profile: "ios1.0:m68ap", spec: .iphone2g,
-                  extraFirmwares: [FirmwareDef(os: "3.0", profile: "ios3.0:m68ap", beta: true)]),
-        // iPhone 3G: iOS 2.0, 2.2.1 and 3.0 (bring-up). Same shell as the 3GS: own model (3d/iphone3g, grey back print), 3GS sizes.
-        DeviceDef(id: "n82ap", name: "iPhone 3G", os: "2.0", model: "iphone3g", profile: "ios2.0:n82ap", spec: .iphone3gs,
-                  extraFirmwares: [FirmwareDef(os: "2.2.1", profile: "ios2.2.1:n82ap", beta: true),
-                                   FirmwareDef(os: "3.0", profile: "ios3.0:n82ap", beta: true)]),
-        // iPhone 3GS: iOS 3.0, 3.1.3, 4.3.5, 5.1.1, 6.1.3 and 6.1.6 (bring-up).
-        DeviceDef(id: "n88ap", name: "iPhone 3GS", os: "3.1.3", model: "iphone3gs", profile: "ios3.1.3:n88ap", spec: .iphone3gs,
-                  extraFirmwares: [FirmwareDef(os: "3.0", profile: "ios3.0:n88ap", beta: true),
-                                   FirmwareDef(os: "4.3.5", profile: "ios4.3.5:n88ap", beta: true),
-                                   FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n88ap", beta: true),
-                                   FirmwareDef(os: "6.1.3", profile: "ios6.1.3:n88ap", beta: true),
-                                   FirmwareDef(os: "6.1.6", profile: "ios6.1.6:n88ap", beta: true)]),
-        // iPhone 4 (GSM shell): black and white (3d/iphone4_black, 3d/iphone4_white; built from 3d/iphone4-4s/iphone4.blend).
-        DeviceDef(id: "n90ap", name: "iPhone 4", os: "6.1.3", model: "iphone4_black", profile: "ios6.1.3", spec: .iphone4,
-                  extraFirmwares: [FirmwareDef(os: "7.1.2", profile: "ios7.1.2", beta: true),
-                                   FirmwareDef(os: "4.0", profile: "ios4.0:n90ap", beta: true),
-                                   FirmwareDef(os: "4.2.1", profile: "ios4.2.1", beta: true),
-                                   FirmwareDef(os: "4.3.5", profile: "ios4.3.5:n90ap", beta: true),
-                                   FirmwareDef(os: "5.0", profile: "ios5.0", beta: true),
-                                   FirmwareDef(os: "5.1.1", profile: "ios5.1.1:n90ap", beta: true)],
-                  colors: [DeviceColor(name: "Black", model: "iphone4_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
-                           DeviceColor(name: "White", model: "iphone4_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
-        // iPhone 4S: iOS 5.0, 5.1.1 and 6.1.3 (bring-up). Own models (3d/iphone4s_*, from 3d/iphone4-4s/iphone4s.blend: band gaps,
-        // mute, screws differ), same sizes as the 4.
-        DeviceDef(id: "n94ap", name: "iPhone 4S", os: "5.1.1", model: "iphone4s_black", profile: "ios5.1.1:n94ap", spec: .iphone4,
-                  extraFirmwares: [FirmwareDef(os: "5.0", profile: "ios5.0:n94ap"),
-                                   FirmwareDef(os: "6.1.3", profile: "ios6.1.3:n94ap", beta: true)],
-                  colors: [DeviceColor(name: "Black", model: "iphone4s_black", swatch: 0x1a1a1a, front: 0x0a0a0a),
-                           DeviceColor(name: "White", model: "iphone4s_white", swatch: 0xe6e6e6, front: 0xf4f4f4)]),
-        // iPhone 5: two colourways (3d/iphone5_slate, 3d/iphone5_white; built from 3d/iphone5-5s/iphone5.blend).
-        DeviceDef(id: "n41ap", name: "iPhone 5", os: "6.1.3", model: "iphone5_slate", profile: "ios6.1.3:n41ap", spec: .iphone5,
-                  extraFirmwares: [FirmwareDef(os: "6.1.4", profile: "ios6.1.4:n41ap"),
-                                   FirmwareDef(os: "7.1.2", profile: "ios7.1.2:n41ap", beta: true)],
-                  colors: [DeviceColor(name: "Black & Slate", model: "iphone5_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
-                           DeviceColor(name: "White & Silver", model: "iphone5_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
-        // iPhone 5s: iOS 7.1.2 and 7.0.1 (A7 / arm64 bring-up). Own models (3d/iphone5s_*, from 3d/iphone5-5s/iphone5s.blend),
-        // same sizes as the 5.
-        DeviceDef(id: "n51ap", name: "iPhone 5s", os: "7.1.2", model: "iphone5s_spacegray", profile: "ios7.1.2:n51ap", spec: .iphone5,
-                  extraFirmwares: [FirmwareDef(os: "7.0.1", profile: "ios7.0.1:n51ap", beta: true),
-                                   FirmwareDef(os: "8.0", profile: "ios8.0:n51ap", beta: true)], beta: true,
-                  colors: [DeviceColor(name: "Space Gray", model: "iphone5s_spacegray", swatch: 0x86878b, front: 0x0a0a0a),
-                           DeviceColor(name: "Silver", model: "iphone5s_silver", swatch: 0xd8d9d8, front: 0xf4f4f5),
-                           DeviceColor(name: "Gold", model: "iphone5s_gold", swatch: 0xdcc6aa, front: 0xf4f4f5)]),
-        // iPad mini (1st gen, Wi-Fi): iOS 6.1.3 (bring-up). Two colourways (3d/3d-gather/ipad-mini-1-wifi/model/ipadmini1_*.usdz).
-        DeviceDef(id: "p105ap", name: "iPad mini", os: "6.1.3", model: "ipadmini1_slate", profile: "ios6.1.3:p105ap", spec: .ipadmini,
-                  beta: true,
-                  colors: [DeviceColor(name: "Black & Slate", model: "ipadmini1_slate", swatch: 0x3a3f45, front: 0x0a0a0a),
-                           DeviceColor(name: "White & Silver", model: "ipadmini1_white", swatch: 0xd6d8d9, front: 0xf4f4f5)]),
+        DeviceDef(id: "n51ap", name: "iPhone 5s", os: "8.0", model: "iphone5s_spacegray", profile: "ios8.0:n51ap", spec: .iphone17,
+                  extraFirmwares: [], beta: false,
+                  colors: [DeviceColor(name: "Space Gray", model: "iphone5s_spacegray", swatch: 0x34c759, front: 0x0a0a0a)]),
     ]
-    let defaultProfile = "ios6.1.3"
+    let defaultProfile = "ios8.0:n51ap"
     /// The picked device. Switching works while iOS is not running (canSwitchDevice: before the first boot or powered
     /// off; the host then starts a fresh run for it). The host checks that device's iOS package (phase .ready or .needRootfs). Saved in purplish.env (PURPLISH_PROFILE) for the next launch.
     @Published var deviceIndex = 0 {

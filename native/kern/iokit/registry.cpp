@@ -1019,20 +1019,21 @@ void Registry::load_device_tree(const std::string& path) {
         // the main screen scale from it (0: scale 1, a 640-point screen, so UIKit picked the iPad idiom and
         // ~ipad artwork). Gated to iOS 4.3+ to keep the 3.x/4.2.1 boots byte-identical; real iBoot sets it on every version.
         const Value* ds = c->props.get("display-scale");
-        if ((profile::os().gfx_v6 || profile::os().mfb_swap_v6) && ds && ds->str.size() >= 4 && !memcmp(ds->str.data(), "\0\0\0\0", 4)) {
+        if (profile::os().gfx_v6 || profile::os().mfb_swap_v6) {
             uint32_t sc = profile::dev().display_scale ? profile::dev().display_scale : profile::dev().screen_w >= 640 ? 2 : 1;
-            c->set("display-scale", Value::d(std::string((const char*)&sc, 4)));
+            bool force_scale = profile::dev().display_scale != 0;
+            if (force_scale || (ds && ds->str.size() >= 4 && !memcmp(ds->str.data(), "\0\0\0\0", 4)))
+                c->set("display-scale", Value::d(std::string((const char*)&sc, 4)));
         }
     }
-    // iBoot fills arm-io/clcd/dot-pitch (the panel's ppi; 0 in the image except on the 3GS). iOS 6 MobileGestalt
-    // main-screen-pitch reads it; UIKit on the iPad mini (163) then uses its 163r keyboard metrics and art.
+    // iBoot fills arm-io/clcd/dot-pitch (or disp0/dot-pitch on A7+); MobileGestalt main-screen-pitch reads it.
     if (uint32_t dp = profile::dev().dot_pitch) {
         for (auto& io : pe->children) {
             if (io->dt_name != "arm-io") continue;
             for (auto& c : io->children) {
-                const Value* v = c->props.get("dot-pitch");
-                if (c->dt_name == "clcd" && v && v->str.size() >= 4 && !memcmp(v->str.data(), "\0\0\0\0", 4))
+                if (c->dt_name == "clcd" || c->dt_name == "disp0") {
                     c->set("dot-pitch", Value::d(std::string((const char*)&dp, 4)));
+                }
             }
         }
     }

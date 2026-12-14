@@ -12,31 +12,23 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            // Mac device window: only the 3D phone; the 2D one under it (black backdrop, drawn body) stays out of sight.
-            PhoneView().opacity(clearStage ? 0 : 1)
-            if Phone3DController.available {
-                // Always in the tree (hidden and paused under Adaptive): coming back needs no reload, so no black gap.
-                let on = !m.showPhone || !m.adaptive
-                Stage3DView(active: on)
-                    .opacity(on ? 1 : 0)
-                    .allowsHitTesting(on)
-                    .accessibilityHidden(!on)
-            } else if !m.showPhone {
-                StartNav().transition(.move(edge: .leading))
+            PhoneView().opacity(m.showPhone ? 1 : 0)
+            if !m.showPhone {
+                StartNav().transition(.opacity)
             }
         }
         .overlay(alignment: .topLeading) {
             if m.showFPS && m.showPhone, let f = m.fps { FPSBadge(gl: f.gl, screen: f.screen) }
         }
         .phoneChrome(hidden: m.showPhone)
-        // The 2D screen view is only drawn while it is seen (Adaptive, or no 3D model): under the 3D phone it is not.
-        .onAppear { m.backend.setScreenShown(!Phone3DController.available || (m.showPhone && m.adaptive)) }
-        .onChange(of: !Phone3DController.available || (m.showPhone && m.adaptive)) { on in   // 1-arg form: iOS 16
+        .onAppear { m.backend.setScreenShown(m.showPhone) }
+        .onChange(of: m.showPhone) { on in
             m.backend.setScreenShown(on)
         }
         .sheet(isPresented: PlatformInfo.windowChrome ? .constant(false) : $m.showSettings) {   // Mac: a Settings window
             StartNav(inSheet: true).environmentObject(m).sheetFrame()
         }
+        .tint(Color(hex: 0x34c759))
     }
 }
 
@@ -107,9 +99,14 @@ struct PhoneSpec: Hashable {
                                     screenW: 121.3, screenH: 161.2, screenTop: 19.5, homeD: 10.0, homeY: 190.5,
                                     earY: 10.7, earW: 0, earH: 0, camDX: 0, camDY: 0, camD: 2.4, band: 0.85,
                                     screenPx: CGSize(width: 768, height: 1024), bodyUnits: 8.4395, bodyMidY: 0)
-    static var current = PhoneSpec.iphone4
+    /// iPhone 17 full-screen display: 6.3-inch 1206x2622 @3x (402x874 pt, 460 ppi).
+    static let iphone17 = PhoneSpec(bodyW: 71.5, bodyH: 149.6, corner: 12.0,
+                                    screenW: 66.6, screenH: 144.8, screenTop: 2.4, homeD: 0, homeY: 0,
+                                    earY: 0, earW: 0, earH: 0, camDX: 0, camDY: 0, camD: 0, band: 0,
+                                    screenPx: CGSize(width: 1206, height: 2622), bodyUnits: 6.3, bodyMidY: 0)
+    static var current = PhoneSpec.iphone17
     /// iOS 7+ firmware picked: the flat Apple logo (ui/boot7.png) and the thin iOS 7 restore bar. Set with the profile.
-    static var flatBoot = false
+    static var flatBoot = true
     static func setFirmware(_ profile: String) {   // "ios7.1.2:n41ap" -> 7
         flatBoot = (Int(profile.dropFirst(3).prefix { $0.isNumber }) ?? 0) >= 7
     }
@@ -173,66 +170,29 @@ struct PhoneView: View {
 
     var body: some View {
         GeometryReader { g in
-            // g respects the safe area; the drawing ignores it, so lay out in full-screen coordinates.
+            // Full-screen edge-to-edge iOS 8 display with iOS 11 / iPhone X gesture bar.
             let ins = g.safeAreaInsets
             let W = g.size.width + ins.leading + ins.trailing
             let H = g.size.height + ins.top + ins.bottom
-            let column = PhoneView.sideColumn(ins)
-            let place = PhoneView.place(m, column: column)
-            let L = m.adaptive ? adaptiveLayout(W: W, H: H, ins: ins, bar: place == .top) : PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit)
-            let cx = ins.leading + g.size.width / 2   // the safe area's middle: closed iPhone Duo, left of its sensor column
-            ZStack(alignment: .topLeading) {
+            let px = PhoneSpec.current.screenPx
+            let aspect = px.height / px.width
+            // On iPhone: fill the entire physical display edge-to-edge. On Mac/iPad: aspect-fit cleanly.
+            let sw: CGFloat = PlatformInfo.isMac || PlatformInfo.isPad ? min(W, H / aspect) : W
+            let sh: CGFloat = PlatformInfo.isMac || PlatformInfo.isPad ? sw * aspect : H
+
+            ZStack {
                 Color.black
-                if !m.adaptive {
-                    PhoneBody(k: L.k).frame(width: L.bw, height: L.bh).position(x: cx, y: L.by + L.bh / 2)
-                    SideButtons(k: L.k, trim: L.trim, origin: CGPoint(x: L.bx, y: L.by))
-                    Earpiece(width: PhoneSpec.current.earW * L.k, height: PhoneSpec.current.earH * L.k).position(x: cx, y: L.by + PhoneSpec.current.earY * L.f * L.k)
-                    FrontCamera(size: PhoneSpec.current.camD * L.k).position(x: cx + PhoneSpec.current.camDX * L.k, y: L.by + (PhoneSpec.current.earY + PhoneSpec.current.camDY) * L.f * L.k)
-                    RoundedRectangle(cornerRadius: 0.4 * L.k)
-                        .fill(Color(white: 0.02))
-                        .overlay(RoundedRectangle(cornerRadius: 0.4 * L.k).stroke(Color(white: 0.17), lineWidth: 0.5))
-                        .frame(width: L.sw + 1.4 * L.k, height: L.sh + 1.4 * L.k)
-                        .position(x: cx, y: L.sy)
-                }
                 ZStack {
                     ScreenHost(view: m.backend.screenView())
                     if m.phase != .running { bootOverlay }
-                }
-                .frame(width: L.sw, height: L.sh)
-                .position(x: cx, y: L.sy)
-                if place != .top {
-                    homeRow(place: place, home: L.home)
-                        .frame(width: g.size.width, height: max(L.home, 44))
-                        .position(x: cx, y: L.hy)
-                }
-                HomeButton(size: L.home, animated: m.adaptive) { down, bare in m.backend.button(bare ? .homePress : .home, down: down) }
-                    .position(x: cx, y: L.hy)
-                if place == .top {
-                (column ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
-                    if m.adaptive && !column {
-                        // no drawn side buttons in adaptive mode: volume on the left, Sleep/Wake on the right
-                        HoldGlassButton(symbol: "minus", width: 22, label: "Volume Down") { m.backend.button(.volDown, down: $0) }
-                        HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { m.backend.button(.volUp, down: $0) }
-                    }
-                    if !column { Spacer(minLength: 0) }
-                    if !PlatformInfo.windowChrome { CornerMenu(open: $menuOpen) }
-                    if m.adaptive && !PlatformInfo.windowChrome {   // Mac: Sleep/Wake is in the toolbar
-                        HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
-                    }
-                    if m.adaptive && column {
-                        HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { m.backend.button(.volUp, down: $0) }
-                        HoldGlassButton(symbol: "minus", width: 22, label: "Volume Down") { m.backend.button(.volDown, down: $0) }
+                    if m.phase == .running {
+                        GestureBarOverlay(safeTop: ins.top, safeBottom: ins.bottom)
                     }
                 }
-                .padding(.horizontal, column ? 0 : 22)
-                .padding(.top, column ? PhoneView.columnTop : PhoneView.barTop(ins, adaptive: m.adaptive))
-                .frame(width: column ? ins.trailing : W, height: H, alignment: .top)
-                .position(x: column ? W - ins.trailing / 2 : W / 2, y: H / 2)
-                }
+                .frame(width: sw, height: sh)
             }
             .frame(width: W, height: H)
             .ignoresSafeArea()
-            .animation(.easeInOut(duration: 0.3), value: place)
         }
         .background((clearStage ? Color.clear : Color.black).ignoresSafeArea())
         .phoneScreenChrome()

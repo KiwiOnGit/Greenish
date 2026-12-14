@@ -474,10 +474,34 @@ JailbreakResult install_bootstrap(const JailbreakOptions& o) {
         "\t\t<key>deb:http://cydia.invoxiplaygames.uk/:./</key>\n"
         "\t\t<dict><key>Type</key><string>deb</string><key>URI</key><string>http://cydia.invoxiplaygames.uk/</string>"
         "<key>Distribution</key><string>./</string><key>Sections</key><array/></dict>\n"
+        "\t\t<key>deb:https://cydia.akemi.ai/:./</key>\n"
+        "\t\t<dict><key>Type</key><string>deb</string><key>URI</key><string>https://cydia.akemi.ai/</string>"
+        "<key>Distribution</key><string>./</string><key>Sections</key><array/></dict>\n"
         "\t</dict>\n</dict>\n</plist>\n";
     std::string meta_dir;
     if (resolve_dir(L, "/private/var/lib/cydia", &meta_dir) && mkdirs_ov(L, meta_dir))
         write_file(o.overlay + meta_dir + "/metadata.plist", (const uint8_t*)kSources, sizeof(kSources) - 1, 0644);
+    // APT config for modern dates & TLS on iOS 8: archived repos have old Valid-Until dates, and iOS 8's 2014
+    // trust store lacks modern root CAs (e.g. ISRG Root X1), which otherwise leaves Cydia repos empty.
+    static const char kAptConf[] =
+        "Acquire::Check-Valid-Until \"false\";\n"
+        "Acquire::https::Verify-Peer \"false\";\n"
+        "Acquire::https::Verify-Host \"false\";\n";
+    std::string apt_conf_dir;
+    if (resolve_dir(L, "/private/etc/apt/apt.conf.d", &apt_conf_dir) && mkdirs_ov(L, apt_conf_dir))
+        write_file(o.overlay + apt_conf_dir + "/99greenish", (const uint8_t*)kAptConf, sizeof(kAptConf) - 1, 0644);
+    // Pre-populate sources.list.d/cydia.list so apt-get and Cydia both see the working repos immediately.
+    static const char kCydiaList[] =
+        "deb http://apt.saurik.com/ ios/1140.12 main\n"
+        "deb http://apt.thebigboss.org/repofiles/cydia/ stable main\n"
+        "deb http://modmyi.saurik.com/ stable main\n"
+        "deb http://zodttd.saurik.com/repo/cydia/ stable main\n"
+        "deb https://lukezgd.github.io/repo/ ./\n"
+        "deb http://cydia.invoxiplaygames.uk/ ./\n"
+        "deb https://cydia.akemi.ai/ ./\n";
+    std::string sources_dir;
+    if (resolve_dir(L, "/private/etc/apt/sources.list.d", &sources_dir) && mkdirs_ov(L, sources_dir))
+        write_file(o.overlay + sources_dir + "/cydia.list", (const uint8_t*)kCydiaList, sizeof(kCydiaList) - 1, 0644);
     // The Home screen icon comes from Cydia's own boot job (no /var/lib/cydia/firmware.ver yet: it runs uicache),
     // started by the syslogd wrapper (apprt/ios/guest/syslogd-wrap.c). installd's app cache is left alone.
     R.ok = R.errors == 0;

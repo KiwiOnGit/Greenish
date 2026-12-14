@@ -3,8 +3,8 @@
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-<key>CFBundleName</key><string>Purplish</string>
-<key>CFBundleDisplayName</key><string>Purplish</string>
+<key>CFBundleName</key><string>Greenish</string>
+<key>CFBundleDisplayName</key><string>Greenish</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.6.0</string>
 <key>CFBundleVersion</key><string>14</string>
@@ -22,17 +22,17 @@
 <key>LSSupportsOpeningDocumentsInPlace</key><true/>
 <!-- Built-in StikJIT (BuiltInJIT.swift, PlugIns/PurplishJIT.appex): finds the RemotePairing (RSD) port over Bonjour
      through LocalDevVPN; falls back to 49152. -->
-<key>NSLocationWhenInUseUsageDescription</key><string>Apps running in Purplish (Weather, Maps) get this device's location.</string>
-<key>NSCameraUsageDescription</key><string>The Camera app running in Purplish shows and takes pictures from this camera.</string>
-<key>NSMicrophoneUsageDescription</key><string>Apps running in Purplish (Voice Memos, games, voice chat) record from this microphone.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Apps running in Greenish (Weather, Maps) get this device's location.</string>
+<key>NSCameraUsageDescription</key><string>The Camera app running in Greenish shows and takes pictures from this camera.</string>
+<key>NSMicrophoneUsageDescription</key><string>Apps running in Greenish (Voice Memos, games, voice chat) record from this microphone.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Siri in the emulated iPhone turns what you say into text on this device.</string>
-<key>NSLocalNetworkUsageDescription</key><string>Purplish talks to this device's developer services over LocalDevVPN to enable JIT.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Greenish talks to this device's developer services over LocalDevVPN to enable JIT.</string>
 <key>NSBonjourServices</key><array><string>_remotepairing._tcp</string></array>
 <key>LSApplicationQueriesSchemes</key><array><string>stikdebug</string><string>localdevvpn</string></array>
-<!-- purplish://: LocalDevVPN returns here after "Connect LocalDevVPN" (localdevvpn://enable?scheme=purplish). -->
+<!-- greenish://: LocalDevVPN returns here after "Connect LocalDevVPN". -->
 <key>CFBundleURLTypes</key><array><dict>
-  <key>CFBundleURLName</key><string>purplish</string>
-  <key>CFBundleURLSchemes</key><array><string>purplish</string></array>
+  <key>CFBundleURLName</key><string>greenish</string>
+  <key>CFBundleURLSchemes</key><array><string>greenish</string><string>purplish</string></array>
 </dict></array>
 <!-- IPA installs: "Open in Purplish" / share sheet (main.mm scene:openURLContexts:) -->
 <key>CFBundleDocumentTypes</key><array><dict>

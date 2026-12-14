@@ -233,7 +233,7 @@ static void deliver(Stream* s, CFTypeRef queue) {
     size_t outSize = sizeof out;
     F.CVPixelBufferLockBaseAddress(pb, 0);
     for (int p = 0; p < 2; p++) {
-        in[1 + 4 * p] = (u32)F.CVPixelBufferGetBaseAddressOfPlane(pb, (size_t)p);
+        in[1 + 4 * p] = (u32)(unsigned long)F.CVPixelBufferGetBaseAddressOfPlane(pb, (size_t)p);
         in[2 + 4 * p] = (u32)F.CVPixelBufferGetBytesPerRowOfPlane(pb, (size_t)p);
         in[3 + 4 * p] = (u32)F.CVPixelBufferGetWidthOfPlane(pb, (size_t)p);
         in[4 + 4 * p] = (u32)F.CVPixelBufferGetHeightOfPlane(pb, (size_t)p);
@@ -541,4 +541,8 @@ __attribute__((visibility("default"))) OSStatus H1ISPCaptureDeviceCreate(CFTypeR
     F.CFRelease(st[1]);
     *out = dev;
     return 0;
+}
+
+__attribute__((visibility("default"))) OSStatus H6ISPCaptureDeviceCreate(CFTypeRef alloc, u32 flags, CFTypeRef* out) {
+    return H1ISPCaptureDeviceCreate(alloc, flags, out);
 }

@@ -10,7 +10,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="${PURPLISH_MAC_OUT:-$HOME/Developer/ios-mac-app-build}"
 CORE="$OUT/core" IPSWB="$OUT/ipsw" OBJ="$OUT/obj" GUEST="$OUT/guest"
-APP="$OUT/Purplish.app"
+APP="$OUT/Greenish.app"
 # Guest OpenGLES, fat armv6+armv7+arm64, made from this repo (native/gles/guest/make-guest-gles.sh) unless given.
 [ -n "${GLES_OVERRIDE:-}" ] || GLES_OVERRIDE="$("$ROOT/native/gles/guest/make-guest-gles.sh" "$OUT/gles-guest/OpenGLES")"
 MIN=14.0
@@ -47,7 +47,7 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MI
   -framework UniformTypeIdentifiers -framework AudioToolbox -framework CoreAudio \
   -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework CoreLocation \
   -framework AVFoundation -framework Speech -framework IOKit \
-  -o "$APP/Contents/MacOS/Purplish"
+  -o "$APP/Contents/MacOS/Greenish"
 
 # 4. Resources: boot logo, iOS 6 GSCapabilities, guest GL override, IPA installer helpers, icon.
 R="$APP/Contents/Resources"
@@ -76,14 +76,15 @@ cp "$ROOT/native/tools/ios6/GSCapabilities-p105ap.plist" "$R/GSCapabilities-p105
 cp "$ROOT/native/tools/ios6/GSCapabilities-n88ap.plist" "$R/GSCapabilities-n88ap.plist"
 if [ -f "$GLES_OVERRIDE" ]; then cp "$GLES_OVERRIDE" "$R/OpenGLES.guest"
 else echo "warning: no guest OpenGLES override at $GLES_OVERRIDE: packages built by the app get no guest GL" >&2; fi
-if command -v ldid >/dev/null && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then
+if "$ROOT/apprt/ios/guest/build-greenish.sh" "$GUEST"; then
+  cp "$GUEST/greenish_ui.dylib" "$R/greenish_ui.guest"
+fi
+if command -v ldid >/dev/null && xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1 && "$ROOT/apprt/ios/guest/build.sh" "$GUEST"; then
   cp "$GUEST/appinstalld" "$R/appinstalld.guest"
   cp "$GUEST/syslogd-wrap" "$R/syslogd-wrap.guest"
-  cp "$GUEST/appinstalld.armv6" "$R/appinstalld-armv6.guest"     # iPhone OS 1/2
+  cp "$GUEST/appinstalld.armv6" "$R/appinstalld-armv6.guest"
   cp "$GUEST/syslogd-wrap.armv6" "$R/syslogd-wrap-armv6.guest"
   cp "$GUEST/appcompat.dylib" "$R/appcompat.guest"
-else
-  echo "warning: guest helpers not built (needs ldid): the app is built without IPA installs" >&2
 fi
 ICON="$ROOT/apprt/ios/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
 if [ -f "$ICON" ]; then

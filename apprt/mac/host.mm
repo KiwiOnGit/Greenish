@@ -97,7 +97,7 @@ static std::atomic<bool> g_profile_changed{false};   // set by the UI; ends the 
 static bool g_profile_fixed = false;                 // under g_profile_mu: booting, the device can no longer change
 static std::string profile_name(void) {
     std::lock_guard<std::mutex> lk(g_profile_mu);
-    return g_profile.empty() ? env_or("PURPLISH_PROFILE", "ios6.1.3") : g_profile;
+    return g_profile.empty() ? env_or("PURPLISH_PROFILE", "ios8.0:n51ap") : g_profile;
 }
 extern "C" bool purplish_set_profile(const char* p) {
     if (!p || !ipsw::known_firmware(p)) return false;
@@ -687,6 +687,14 @@ static void jailbreak_overlay_now(void) {
     if (!r.ok) { jb_fail(r.error); return; }
     g_jb_state = JB_DONE;
     LOG("Jailbroken in %.1f s: %llu files", now_s() - t, (unsigned long long)r.files);
+}
+
+extern "C" void greenish_trigger_control_center(void) {
+    if (g_boot_ov.empty()) return;
+    std::string dir = g_boot_ov + "/private/tmp";
+    mkdir(dir.c_str(), 0777);
+    int fd = open((dir + "/.greenish_cc").c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    if (fd >= 0) close(fd);
 }
 
 extern "C" void purplish_jailbreak(void) {

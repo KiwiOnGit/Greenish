@@ -12,9 +12,9 @@
 # needs JIT: built-in helper (external-sources/StikJIT present) or StikDebug.
 set -e
 HERE=${0:A:h}
-BUILD=${BUILD:-$HOME/Developer/ios-purplish-build-iphone}
+BUILD=${BUILD:-$HOME/Developer/ios-greenish-build-iphone}
 TEAM=${TEAM:-99V2REC394}
-BUNDLE_ID=${BUNDLE_ID:-dev.purplish.emu}
+BUNDLE_ID=${BUNDLE_ID:-dev.greenish.emu}
 zsh $HERE/core.sh $BUILD 17.0
 echo "== build app"
 cmake -G Xcode -S $HERE -B $BUILD/app/xcode -DEMU_BUILD=$BUILD -DTEAM=$TEAM -DBUNDLE_ID=$BUNDLE_ID >/dev/null

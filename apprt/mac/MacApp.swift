@@ -26,6 +26,7 @@ final class MacBackend: EmulatorBackend {
         return purplish_package_dir(profile, &buf, Int32(buf.count)) ? URL(fileURLWithPath: String(cString: buf)) : nil
     }
     func deletePackage(_ profile: String, userOnly: Bool) -> Bool { purplish_delete_package(profile, userOnly) != 0 }
+    func triggerControlCenter() { greenish_trigger_control_center() }
     func touch(phase: Int, x: Int, y: Int) { purplish_touch(Int32(phase), Int32(x), Int32(y)) }
     func touches(_ t: [ScreenTouch]) {
         let c = t.map { PurplishTouch(id: $0.id, phase: Int32($0.phase), x: Int32($0.x), y: Int32($0.y)) }
@@ -88,9 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The app's one window (apprt/mac/MacUI.swift); no SwiftUI window scene.
     func applicationDidFinishLaunching(_ n: Notification) {
         guard let m = AppDelegate.model else { return }
-        // One layout on the Mac: the window is the size (Best Fit). Older settings may hold Adaptive / Real / Free.
-        m.startView = .fit
-        m.displayMode = .fit
+        m.startView = .adaptive
+        m.displayMode = .adaptive
         StageWindowController.shared.open(m)
         flushPending()
     }

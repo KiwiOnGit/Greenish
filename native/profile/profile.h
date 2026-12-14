@@ -143,12 +143,15 @@ inline bool pre3() { const char* v = os().version; return (v[0] == '1' || v[0] =
 inline bool ios8plus() { const char* v = os().version; return v[0] >= '8' && v[0] <= '9' ? v[1] == '.' : v[0] == '1' && v[1] >= '0' && v[1] <= '9'; }
 // iPhone OS 1.x-3.x: VideoToolbox loads decoders from /System/Library/VideoDecoders (media/guest plugin + PurplishVideoDecoder).
 inline bool vt_plugins() { const char* v = os().version; return v[0] >= '1' && v[0] <= '3' && v[1] == '.'; }
-// iOS 6.1.3 on the iPhone 4, 4S and 5: the guest camera capture plugin (media/guest/purplishcam.c) + AppleH1CamIn.
+// iOS 6.1.3 on the iPhone 4, 4S and 5, plus iOS 8.0 on the iPhone 5s (Greenish): guest camera capture plugin.
 inline bool camera_plugin() {
+    if (ios8plus() && !strcmp(dev().id, "n51ap")) return true;
     return os().version[0] == '6' && os().version[1] == '.' &&
            (!strcmp(dev().id, "n90ap") || !strcmp(dev().id, "n41ap") || !strcmp(dev().id, "n94ap") ||
             !strcmp(dev().id, "n88ap"));
 }
+// Runtime display override (host native resolution on iPhone 17, etc.), applied in select().
+void set_screen_override(uint32_t w, uint32_t h, uint32_t scale, uint32_t dot_pitch);
 // 64-bit MIG layouts: iOS 6+ (commpage moved off 0x40000000) or Os::mig64.
 inline bool mig64() { return os().comm_base != 0x40000000 || os().mig64; }
 uint32_t ncpu();                 // dev().ncpu, or PURPLISH_NCPU (1..8) to override for tests

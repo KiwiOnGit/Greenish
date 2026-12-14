@@ -63,14 +63,13 @@ static const Device kDevices[] = {
      "armv6", 6, 0x8ff620d8, 412000000, "AppleWM8991Audio", nullptr,
      // UID from Celestial.framework/N82/RouteNameToAudioDeviceUID.plist ("Default"; WM1817 = Apple's WM8991 part).
      "AppleBasebandOutput:Baseband;AppleBasebandInput:Baseband Input", 1, "Codec"},
-    // iPhone 5s (GSM), 16 GB space grey (A7 bring-up, branch ios-versions). 640x1136, 1 GB, S5L8960X (Cyclone, arm64,
-    // 2 cores, 1.3 GHz). The system is arm64-only on this device (launchd, SpringBoard, daemons); 32-bit apps use the
-    // armv7s cache. PMU, codec and video decoder class names are the iPhone 5 ones until read from an n51 kernelcache.
+    // iPhone 5s (GSM) running Greenish full-screen (defaults to iPhone 17: 1206x2622 @3x, 460 ppi; overridden at runtime
+    // by the host device's native screen or GREENISH_SCREEN_W/H/SCALE). 1 GB, S5L8960X (Cyclone, arm64, 2 cores, 1.3 GHz).
     {"n51ap", "N51AP", "iPhone6,1", "N51AP", "N51DEV", "ME305", "B", "s5l8960x", "RELEASE_ARM64_S5L8960X",
-     640, 1136, 1024, 1048576, "AppleD1972PMUPowerSource", 1560, nullptr,
+     1206, 2622, 1024, 1048576, "AppleD1972PMUPowerSource", 1560, nullptr,
      "arm64", 0, 0x37a09642, 1300000000, "AppleCS42L65Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L65Audio:Voice:glob=ap2v/ap2d "
-     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true, nullptr, true, false, true},
+     "AppleCS42L65Audio:Reference:glob=ap2x", 2, "Codec", true, "inpt*=imic/smic/fmic", true, true, true, 3, 460},
     // iPad mini (Wi-Fi, iPad2,5), 16 GB black (iOS 6.1.3 bring-up). 768x1024 at scale 1, 512 MB, A5 (S5L8942X: 32 nm
     // dual Cortex-A9, armv7, 1 GHz, 1 MB L2). From the 10B329 p105ap DeviceTree (pmu,d1946, spi2/audio-codec
     // audio-control,cs42l81 with dmic1a-intmic 'imic', two cs35l19 speaker amps, vxd,s5l8940x) and kernelcache
@@ -204,6 +203,19 @@ static const Os kOses[] = {
 };
 
 static Profile g_cur;
+static Device g_dev_active;
+static uint32_t g_over_w = 0, g_over_h = 0, g_over_scale = 0, g_over_ppi = 0;
+
+void set_screen_override(uint32_t w, uint32_t h, uint32_t scale, uint32_t dot_pitch) {
+    g_over_w = w & ~1u;
+    g_over_h = h & ~1u;
+    g_over_scale = scale;
+    g_over_ppi = dot_pitch;
+}
+
+extern "C" void greenish_set_screen(uint32_t w, uint32_t h, uint32_t scale, uint32_t ppi) {
+    set_screen_override(w, h, scale, ppi);
+}
 
 std::string Profile::name() const {
     return std::string(os ? os->id : "?") + ":" + (dev ? dev->id : "?");
@@ -298,15 +310,26 @@ bool select(const std::string& spec, const std::string& root, const std::string&
     if (o->version[0] == '1' || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4' || o->version[0] == '5')
         fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
     g_cur.os = o;
-    g_cur.dev = d;
+    g_dev_active = *d;
+    uint32_t ow = g_over_w, oh = g_over_h, os = g_over_scale, op = g_over_ppi;
+    if (const char* e = getenv("GREENISH_SCREEN_W"); e && atoi(e) >= 320) ow = (uint32_t)atoi(e) & ~1u;
+    if (const char* e = getenv("GREENISH_SCREEN_H"); e && atoi(e) >= 480) oh = (uint32_t)atoi(e) & ~1u;
+    if (const char* e = getenv("GREENISH_SCREEN_SCALE"); e && atoi(e) >= 1 && atoi(e) <= 4) os = (uint32_t)atoi(e);
+    if (const char* e = getenv("GREENISH_DOT_PITCH"); e && atoi(e) >= 100) op = (uint32_t)atoi(e);
+    if (ow && oh) { g_dev_active.screen_w = ow; g_dev_active.screen_h = oh; }
+    if (os) g_dev_active.display_scale = os;
+    if (op) g_dev_active.dot_pitch = op;
+    g_cur.dev = &g_dev_active;
     g_cur.root_disk_bytes = o->root_disk_bytes;
     if (!g_cur.root_disk_bytes) {
         struct statfs sf;
         if (statfs(root.c_str(), &sf) == 0) g_cur.root_disk_bytes = (uint64_t)sf.f_blocks * sf.f_bsize;
         if (!g_cur.root_disk_bytes) g_cur.root_disk_bytes = 512ull << 20;
     }
-    fprintf(stderr, "ios-user: profile %s (iOS %s %s, %s %s, %ux%u)\n", g_cur.name().c_str(), o->version, o->build, d->hw_machine,
-            d->compatible, d->screen_w, d->screen_h);
+    fprintf(stderr, "ios-user: profile %s (iOS %s %s, %s %s, %ux%u @%ux %uppi)\n", g_cur.name().c_str(), o->version, o->build,
+            g_dev_active.hw_machine, g_dev_active.compatible, g_dev_active.screen_w, g_dev_active.screen_h,
+            g_dev_active.display_scale ? g_dev_active.display_scale : (g_dev_active.screen_w >= 640 ? 2u : 1u),
+            g_dev_active.dot_pitch);
     return true;
 }
 

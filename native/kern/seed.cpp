@@ -445,17 +445,22 @@ static void seed_camera_plugin(const std::string& root, const std::string& overl
         dir = overlay + d;
         mkdir(dir.c_str(), 0755);
     }
-    std::string path = dir + "/H1ISP.mediacapture";
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        std::string cur(kPurplishCamSize + 1, '\0');
-        bool same = fread(&cur[0], 1, cur.size(), f) == kPurplishCamSize && !memcmp(cur.data(), kPurplishCam, kPurplishCamSize);
-        fclose(f);
-        if (same) return;
-    }
-    if (FILE* f = fopen(path.c_str(), "wb")) {
-        fwrite(kPurplishCam, 1, kPurplishCamSize, f);
-        fclose(f);
-        chmod(path.c_str(), 0755);
+    auto write_cam = [&](const std::string& path) {
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            std::string cur(kPurplishCamSize + 1, '\0');
+            bool same = fread(&cur[0], 1, cur.size(), f) == kPurplishCamSize && !memcmp(cur.data(), kPurplishCam, kPurplishCamSize);
+            fclose(f);
+            if (same) return;
+        }
+        if (FILE* f = fopen(path.c_str(), "wb")) {
+            fwrite(kPurplishCam, 1, kPurplishCamSize, f);
+            fclose(f);
+            chmod(path.c_str(), 0755);
+        }
+    };
+    write_cam(dir + "/H1ISP.mediacapture");
+    if (profile::ios8plus() && !strcmp(profile::dev().id, "n51ap")) {
+        write_cam(dir + "/H6ISP.mediacapture");
     }
 #else
     (void)root, (void)overlay;
@@ -467,7 +472,7 @@ static void seed_camera_plugin(const std::string& root, const std::string& overl
 // LocationServicesEnabled (the Settings > Privacy switch, normally turned on in Setup, which NOSETUP skips) only
 // when absent, so a user's "off" stays; CompassIgnoreCalibration every boot. IOSUSER_NO_GPS=1 leaves the domain alone.
 static void seed_location(const std::string& overlay) {
-    if (getenv("IOSUSER_NO_GPS") || profile::os().version[0] != '6') return;
+    if (getenv("IOSUSER_NO_GPS") || atoi(profile::os().version) < 6) return;
     const std::string dir = overlay + "/private/var/mobile/Library/Preferences", path = dir + "/com.apple.locationd.plist";
     CFPropertyListRef pl = read_plist(path);
     CFMutableDictionaryRef d = pl && CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)pl : nullptr;

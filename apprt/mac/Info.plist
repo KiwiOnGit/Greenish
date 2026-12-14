@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleExecutable</key><string>Purplish</string>
-  <key>CFBundleIdentifier</key><string>com.olliemunday.purplish.mac</string>
-  <key>CFBundleName</key><string>Purplish</string>
-  <key>CFBundleDisplayName</key><string>Purplish</string>
+  <key>CFBundleExecutable</key><string>Greenish</string>
+  <key>CFBundleIdentifier</key><string>dev.greenish.emu.mac</string>
+  <key>CFBundleName</key><string>Greenish</string>
+  <key>CFBundleDisplayName</key><string>Greenish</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.6.0</string>
@@ -15,12 +15,12 @@
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
-  <key>NSLocationUsageDescription</key><string>Apps running in Purplish (Weather, Maps) get this Mac's location.</string>
-  <key>NSLocationWhenInUseUsageDescription</key><string>Apps running in Purplish (Weather, Maps) get this Mac's location.</string>
-  <key>NSCameraUsageDescription</key><string>The Camera app running in Purplish shows and takes pictures from this camera.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Apps running in Purplish (Voice Memos, games, voice chat) record from this microphone.</string>
+  <key>NSLocationUsageDescription</key><string>Apps running in Greenish (Weather, Maps) get this Mac's location.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Apps running in Greenish (Weather, Maps) get this Mac's location.</string>
+  <key>NSCameraUsageDescription</key><string>The Camera app running in Greenish shows and takes pictures from this camera.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Apps running in Greenish (Voice Memos, games, voice chat) record from this microphone.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Siri in the emulated iPhone turns what you say into text on this Mac.</string>
-  <key>NSHumanReadableCopyright</key><string>Purplish</string>
+  <key>NSHumanReadableCopyright</key><string>Greenish</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

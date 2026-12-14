@@ -23,6 +23,7 @@ final class DeviceBackend: EmulatorBackend {
         return purplish_package_dir(profile, &buf, Int32(buf.count)) ? URL(fileURLWithPath: String(cString: buf)) : nil
     }
     func deletePackage(_ profile: String, userOnly: Bool) -> Bool { purplish_delete_package(profile, userOnly) != 0 }
+    func triggerControlCenter() { greenish_trigger_control_center() }
     func touch(phase: Int, x: Int, y: Int) { purplish_touch(Int32(phase), Int32(x), Int32(y)) }
     func touches(_ t: [ScreenTouch]) {
         let c = t.map { PurplishTouch(id: $0.id, phase: Int32($0.phase), x: Int32($0.x), y: Int32($0.y)) }
@@ -99,6 +100,9 @@ final class DeviceBackend: EmulatorBackend {
 final class PortraitHostingController: UIHostingController<AnyView> {
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { foldable ? .allButUpsideDown : .portrait }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { [.bottom, .top] }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var prefersStatusBarHidden: Bool { true }
     @available(iOS 26.0, *)
     override var prefersInterfaceOrientationLocked: Bool { !foldable || pinned }   // iPadOS 26+: lock while full screen
 
@@ -148,6 +152,15 @@ final class PortraitHostingController: UIHostingController<AnyView> {
 
 @_cdecl("purplish_make_root_vc")
 func purplish_make_root_vc() -> UnsafeMutableRawPointer {
+    // Match the host iPhone's native screen resolution (e.g. iPhone 17: 1206x2622 @3x, 460 ppi).
+    let nb = UIScreen.main.nativeBounds.size
+    let w = UInt32(min(nb.width, nb.height).rounded()) & ~UInt32(1)
+    let h = UInt32(max(nb.width, nb.height).rounded()) & ~UInt32(1)
+    let sc = UInt32(max(1, min(4, UIScreen.main.nativeScale.rounded())))
+    let ppi: UInt32 = sc >= 3 ? 460 : 326
+    if w >= 320 && h >= 480 {
+        greenish_set_screen(w, h, sc, ppi)
+    }
     MainActor.assumeIsolated {
         let m = EmuModel(backend: DeviceBackend())
         let vc = PortraitHostingController(rootView: AnyView(RootView().environmentObject(m)))

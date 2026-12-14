@@ -44,3 +44,5 @@ int purplish_install_poll(char* buf, size_t n); // IPAs waiting; buf = guest sta
 void purplish_pcache_set_enabled(bool on);      // apprt/mac/host.mm: precompiled system code on/off from the next start
 int64_t purplish_pcache_info(int* state);       // bytes on disk; state 0 none, 1 ready, 2 recording now
 void purplish_pcache_reset(void);               // deletes it (a recording stops); the next start records it again
+void greenish_set_screen(uint32_t w, uint32_t h, uint32_t scale, uint32_t ppi); // native screen resolution override
+void greenish_trigger_control_center(void);     // top-right gesture -> open iOS 8 Control Center

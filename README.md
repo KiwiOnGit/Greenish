@@ -1,13 +1,28 @@
-<p align="center">
-  <img src="art/readme-icon.png" width="144" alt="Purplish icon">
-</p>
+# Greenish
 
-<h1 align="center">Purplish</h1>
+**iOS 8.0 on iPhone 5s, full-screen at native iPhone 17 resolution (`1206×2622 @3x`) with an iOS 11-style gesture bar.**
 
-<p align="center">
-  <b>Classic iOS, running on your iPhone.</b><br>
-  <sub>iPhone OS 1 to iOS 8</sub>
-</p>
+Greenish is a fork of [Purplish](https://github.com/olliemunday/Purplish) focused exclusively on running a modified full-screen iPhone 5s iOS 8.0 image that feels like iOS 8 released on a modern iPhone 17:
+
+- **iPhone 5s iOS 8.0 only, edge-to-edge full screen** (no 3D bezel or device carousel).
+- **Native device resolution**: automatically matches the host iPhone's native screen pixels and scale (`1206×2622 @3x`, `402×874 pt`, `460 ppi` on iPhone 17; also configurable via `GREENISH_SCREEN_W`, `GREENISH_SCREEN_H`, `GREENISH_SCREEN_SCALE`, `GREENISH_DOT_PITCH`).
+- **iOS 11 / iPhone X-style Gesture Bar (`ui/Sources/GestureBar.swift` + `apprt/ios/guest/greenish_ui.c`)**:
+  - Bottom home indicator pill with fluid drag/rubber-band animation and haptics.
+  - Swipe up from bottom → Home / Unlock.
+  - Swipe up and hold → App Switcher (double-Home).
+  - Swipe left/right along the bottom bar → App Switcher / Quick Switch.
+  - Swipe down from top-right corner → Control Center (disables bottom-edge Control Center grabber conflict).
+  - Double-tap top-center (Dynamic Island area) → Greenish Settings sheet.
+- **Full iOS 8 hardware & jailbreak features**:
+  - **Camera passthrough**: arm64 `H6ISP.mediacapture` / `H1ISP.mediacapture` plugin + `AppleH1CamIn` / `AppleJPEGDriver`.
+  - **Microphone passthrough**: `n51ap` built-in mic DataSources (`inpt*=imic/smic/fmic`) + `audio_codec_records`.
+  - **Location & Compass**: `locationd` NMEA GPS seeding and `CLMagnetometer` enabled on iOS 8+.
+  - **Rotation**: CoreMotion accelerometer & gyro passthrough with portrait-locked host view so iOS 8 rotates natively.
+  - **Cydia / Jailbreak repos**: APT config (`99greenish` disabling expired `Valid-Until` & 2014 TLS root CA rejections), pre-seeded `cydia.list` with working repos (BigBoss, ModMyi, ZodTTD, LukeZGD, InvoxiPlayGames, Karen's repo), and `syslogd-wrap` enabled for iOS 8.
+
+---
+
+<h2 align="center">Upstream Purplish</h2>
 
 <br>
 

@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Purplish's settings: one navigation stack (Settings > Graphics, Settings > JIT). A sheet over the 3D stage or
+/// Greenish's settings: one navigation stack (Settings > Graphics, Settings > JIT). A sheet over the 3D stage or
 /// the phone; full screen at launch only when the app has no 3D model.
 struct StartNav: View {
     @EnvironmentObject var m: EmuModel
@@ -34,12 +34,12 @@ struct SettingsPage: View {
 
     static var versionText: String {
         let info = Bundle.main.infoDictionary
-        return "Purplish \(info?["CFBundleShortVersionString"] as? String ?? "?")"
+        return "Greenish \(info?["CFBundleShortVersionString"] as? String ?? "?")"
     }
 
     var body: some View {
         Form {
-            if !Phone3DController.available { DeviceStatusSection() }   // else the picker panel shows it
+            DeviceStatusSection()
 
             DeviceOptionsSection()
 
@@ -52,7 +52,7 @@ struct SettingsPage: View {
                 NavigationLink(value: Route.jit) { Label("JIT", systemImage: "bolt") }
                 #endif
                 NavigationLink(value: Route.storage) { Label("Storage", systemImage: "internaldrive") }
-                ShareLink(item: RunLog(), preview: SharePreview("Purplish log", image: Image(systemName: "doc.text"))) {
+                ShareLink(item: RunLog(), preview: SharePreview("Greenish log", image: Image(systemName: "doc.text"))) {
                     Label("Share Log", systemImage: "doc.text")
                 }
             }
@@ -84,12 +84,17 @@ struct DeviceStatusSection: View {
     var body: some View {
         Section {
             LabeledContent {
-                Text("iOS \(m.osVersion)")
+                Text("iOS \(m.osVersion) · Full Screen")
             } label: {
-                Label(m.deviceName, systemImage: m.device.id == "p105ap" ? "ipad" : "iphone")
+                Label(m.deviceName, systemImage: "iphone")
+            }
+            if m.phase == .ready || m.phase == .off {
+                Button { m.boot() } label: { Label("Power On iOS \(m.osVersion)", systemImage: "power") }
+            } else if m.phase == .running || m.phase == .booting {
+                Button { m.showPhone = true; m.showSettings = false } label: { Label("Show iOS \(m.osVersion)", systemImage: "iphone") }
             }
             if m.phase == .needRootfs {
-                Button { m.buildRootfs() } label: { Label("Restore iOS \(m.osVersion)", systemImage: "arrow.down.circle") }
+                Button { m.buildRootfs() } label: { Label("Download & Restore iOS \(m.osVersion)", systemImage: "arrow.down.circle") }
             }
             if m.phase == .installing || m.phase == .priming {
                 ProgressView(value: m.rootfsProgress)
@@ -134,10 +139,10 @@ struct RunLog: Transferable {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("logs", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)   // only the newest copy is kept
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let out = dir.appendingPathComponent("Purplish-log-\(f.string(from: Date())).txt")
+        let out = dir.appendingPathComponent("Greenish-log-\(f.string(from: Date())).txt")
         let info = Bundle.main.infoDictionary
         let version = "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))"
-        var header = "Purplish \(version)\n"
+        var header = "Greenish \(version)\n"
         header += "Host: \(hostModel()), \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
         header += "Saved: \(Date())\n\n"
         var data = Data(header.utf8)
@@ -176,8 +181,8 @@ extension EmuModel {
     var startupFooter: String? {
         switch phase {
         case .needRootfs:
-            return "Purplish builds iOS \(osVersion) from Apple's restore file. It downloads about \(osVersion.hasPrefix("7") ? "1.2 GB" : "940 MB") and needs 3 GB free. " + PlatformInfo.ipswHint
-        case .installing: return "Getting iOS \(osVersion). Keep Purplish open."
+            return "Greenish builds iOS \(osVersion) from Apple's restore file. It downloads about \(osVersion.hasPrefix("7") ? "1.2 GB" : "940 MB") and needs 3 GB free. " + PlatformInfo.ipswHint
+        case .installing: return "Getting iOS \(osVersion). Keep Greenish open."
         case .priming: return "iOS is setting itself up, like a new \(device.kind). This takes about two minutes, once."
         case .ready: return "Tap \(deviceName) to turn it on or change its options."
         case .off: return "\(deviceName) is turned off. Tap it to turn it on again."
@@ -191,7 +196,7 @@ extension EmuModel {
             let s = status
             let title = s.hasPrefix("iOS stopped") ? "iOS Stopped"
                 : s.localizedCaseInsensitiveContains("memory") ? "Could Not Prepare Memory" : "Could Not Start iOS"
-            return (title, s.isEmpty ? "Quit Purplish and open it again." : s)
+            return (title, s.isEmpty ? "Quit Greenish and open it again." : s)
         }
         if jitNeedsChoice {
             return ("JIT Not Enabled", "Use StikDebug, or a pairing file in Settings > JIT.")
@@ -310,7 +315,7 @@ struct DeviceOptionsSection: View {
         .alert("Precompiled System Code", isPresented: $infoPrecompile) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Keeps iOS \(m.osVersion)'s translated system code after the first start, so later starts use less CPU. It is made again after each Purplish update. This switch is for this device only; the default for all devices is in Settings > JIT. Applies the next time iOS starts. Its size is under Storage.")
+            Text("Keeps iOS \(m.osVersion)'s translated system code after the first start, so later starts use less CPU. It is made again after each Greenish update. This switch is for this device only; the default for all devices is in Settings > JIT. Applies the next time iOS starts. Its size is under Storage.")
         }
         .alert("Reset Device", isPresented: $infoReset) {
             Button("OK", role: .cancel) {}
@@ -351,7 +356,7 @@ struct DeviceOptionsSection: View {
             Button("Jailbreak") { m.startJailbreak() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Purplish downloads Cydia (8 MB) and installs it in iOS \(m.osVersion)." + (up ? " iOS restarts to finish." : ""))
+            Text("Greenish downloads Cydia (8 MB) and installs it in iOS \(m.osVersion)." + (up ? " iOS restarts to finish." : ""))
         }
     }
 }
@@ -646,7 +651,7 @@ struct StorageVersionPage: View {
         .alert("Not Deleted", isPresented: $refused) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("\(name) is in use, so Purplish did not delete it.")
+            Text("\(name) is in use, so Greenish did not delete it.")
         }
     }
 
@@ -770,7 +775,7 @@ struct JITChoiceView: View {
         VStack(spacing: 14) {
             Image(systemName: "bolt.fill").font(.system(size: 40)).foregroundStyle(.secondary)
             Text("Enable JIT").font(.title2.bold())
-            Text(error ?? (m.builtIn.failed ? "That didn't work. Check LocalDevVPN is on, then try again." : "Purplish needs JIT to run iOS."))
+            Text(error ?? (m.builtIn.failed ? "That didn't work. Check LocalDevVPN is on, then try again." : "Greenish needs JIT to run iOS."))
                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 300)
             if m.builtIn.supported {
                 VStack(spacing: 10) {
@@ -848,14 +853,14 @@ struct JITPage: View {
         } header: {
             Text("Performance")
         } footer: {
-            Text(m.settingsChanged ? "Saved. Quit Purplish and open it again to use it."
+            Text(m.settingsChanged ? "Saved. Quit Greenish and open it again to use it."
                  : "Memory for translated code. Bigger means fewer slowdowns in big games. Unused memory goes back to iOS.")
         }
         .onChange(of: m.jitCacheMB) { _ in restartNote = true }
-        .alert("Restart Purplish", isPresented: $restartNote) {
+        .alert("Restart Greenish", isPresented: $restartNote) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("The new JIT cache size is used the next time Purplish opens. Quit Purplish and open it again.")
+            Text("The new JIT cache size is used the next time Greenish opens. Quit Greenish and open it again.")
         }
         if m.precompileAvailable {
             Section {
