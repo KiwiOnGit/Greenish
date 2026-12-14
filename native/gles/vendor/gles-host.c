@@ -5320,6 +5320,52 @@ static bool gles_pvrtc_native(uint32_t target, uint32_t level, uint32_t format, 
     *r = gles_reject(err);
     return true;
 }
+
+/*
+ * glTexStorage2DEXT with a PVRTC format: allocate the levels the way the texture's uploads store them
+ * (gles_pvrtc_default_mode), so a storage texture costs what a glCompressedTexImage2D one does rather than RGBA8
+ * (8x the blocks at 4bpp, 16x at 2bpp). The guest's later full-level CompressedTexSubImage2D keeps each level's mode.
+ * True when handled (*r is the call's result); false when RGBA8 is the store and the caller allocates it: the
+ * default without native PVRTC, or the host refused native level 0 for this texture.
+ */
+static bool gles_pvrtc_storage(uint32_t target, uint32_t levels, uint32_t format, uint32_t w, uint32_t h,
+                               int64_t *r)
+{
+    int bpp = (format == PVRTC_RGB_2BPP || format == PVRTC_RGBA_2BPP) ? 2 : 4;
+    bool alpha = format == PVRTC_RGBA_2BPP || format == PVRTC_RGBA_4BPP;
+    unsigned mode = gles_pvrtc_default_mode();
+    for (uint32_t level = 0; level < levels; level++) {
+        if (mode == GLES_PVRTC_NATIVE) {
+            size_t standard = pvrtc_size(MAX(w, bpp == 2 ? 16u : 8u), MAX(h, 8u), bpp);
+            /* No data: zero blocks. A refusal past level 0 is reported and fails the call (a mixed chain samples
+             * black); level 0 refused means nothing is allocated yet and the texture decodes. */
+            if (gles_pvrtc_native(target, level, format, w, h, NULL, 0, standard, false, level == 0, r)) {
+                if (*r) return true;
+                w = MAX(w / 2, 1u); h = MAX(h / 2, 1u);
+                continue;
+            }
+            mode = gles_pvrtc_16_on ? GLES_PVRTC_16BIT : GLES_PVRTC_RGBA8;
+        }
+        if (mode == GLES_PVRTC_RGBA8) return false;     /* only reached at level 0 */
+        /* GLES_PVRTC_16BIT: the storage gles_pvrtc_upload's 16-bit replacement writes into. */
+        GLenum fmt = alpha ? GL_RGBA : GL_RGB;
+        GLenum type = alpha ? GL_UNSIGNED_SHORT_4_4_4_4 : GL_UNSIGNED_SHORT_5_6_5;
+        if (!gles_charge_texture(target, level, (uint64_t)w * h * 2)) {
+            *r = gles_reject(GL_OUT_OF_MEMORY);
+            return true;
+        }
+        gles_texture_begin();
+        glTexImage2D(target, level, fmt, w, h, 0, fmt, type, NULL);
+        if ((*r = gles_texture_end(target, level, (GLESPVRTCLevel){ w, h, format, GLES_PVRTC_16BIT }))) return true;
+        gles_pvrtc_decoded_bytes += (uint64_t)w * h * 2;
+        gles_pvrtc_decoded_n++;
+        w = MAX(w / 2, 1u); h = MAX(h / 2, 1u);
+    }
+    glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
+    gles_pvrtc_texture(true)->immutable_levels = levels;
+    *r = 0;
+    return true;
+}
 #endif
 
 static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
@@ -5498,7 +5544,8 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
     case PVRTC_RGBA_2BPP:
     case PVRTC_RGBA_4BPP:
         /* Allocate every level as RGBA8 so compressed subimage uploads can
-         * decode into the same host format on every backend. */
+         * decode into the same host format on every backend. EAGL2 first
+         * tries the store its uploads use (gles_pvrtc_storage). */
         pvrtc_format = internal;
         host_internal = format = GL_RGBA;
         bpp = 4;
@@ -5510,6 +5557,12 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
     if ((uint64_t)w * h * bpp > GLES_MAX_TEX_BYTES) {
         return gles_reject(GL_OUT_OF_MEMORY);
     }
+#ifdef GLES_HOST_EAGL2
+    if (pvrtc_format) {
+        int64_t r;
+        if (gles_pvrtc_storage(target, levels, pvrtc_format, w, h, &r)) return r;
+    }
+#endif
     for (unsigned level = 0; level < levels; level++) {
         uint64_t bytes = (uint64_t)w * h * bpp;
         if (!gles_charge_texture(target, level, bytes)) {
@@ -5521,6 +5574,10 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
         GLESPVRTCLevel image = {0};
         if (pvrtc_format) image = (GLESPVRTCLevel){ w, h, pvrtc_format, GLES_PVRTC_RGBA8 };
         if (gles_texture_end(target, level, image)) return -1;
+        if (pvrtc_format) {
+            gles_pvrtc_decoded_bytes += bytes;
+            gles_pvrtc_decoded_n++;
+        }
         w = MAX(w / 2, 1u); h = MAX(h / 2, 1u);
     }
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
