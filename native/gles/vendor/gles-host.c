@@ -5353,7 +5353,8 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
     unsigned mode = GLES_PVRTC_RGBA8;
     if (replace) {
         GLESPVRTC *texture = gles_pvrtc_texture(false);
-        if (!texture || texture->levels[level].width != w ||
+        if (!texture || (texture->immutable_levels && level >= texture->immutable_levels) ||
+            texture->levels[level].width != w ||
             texture->levels[level].height != h || texture->levels[level].format != format) {
             gles_refuse("pvrtc:replace-mismatch");
             gles_debug_texture(target);
@@ -5460,6 +5461,7 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
 {
     uint32_t target = a[0], levels = a[1], internal = a[2], w = a[3], h = a[4];
     GLenum format, type = GL_UNSIGNED_BYTE, host_internal = internal;
+    uint32_t pvrtc_format = 0;
     unsigned bpp;
     if (target != GL_TEXTURE_2D) return gles_reject(GL_INVALID_ENUM);
     if (!levels || (int32_t)levels < 0 || !w || !h || w > 4096 || h > 4096) {
@@ -5491,6 +5493,16 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
     case 0x881a: format = GL_RGBA; type = gles_host_type(0x8d61); bpp = 8; break;
     case 0x8815: format = GL_RGB; type = GL_FLOAT; bpp = 12; break;
     case 0x8814: format = GL_RGBA; type = GL_FLOAT; bpp = 16; break;
+    case PVRTC_RGB_2BPP:
+    case PVRTC_RGB_4BPP:
+    case PVRTC_RGBA_2BPP:
+    case PVRTC_RGBA_4BPP:
+        /* Allocate every level as RGBA8 so compressed subimage uploads can
+         * decode into the same host format on every backend. */
+        pvrtc_format = internal;
+        host_internal = format = GL_RGBA;
+        bpp = 4;
+        break;
     default:
         gles_refuse("texstorage:format:0x%x", internal);
         return gles_reject(GL_INVALID_ENUM);
@@ -5506,7 +5518,9 @@ static int64_t gles_tex_storage_2d(const uint32_t *a)
         /* No client data: unpack row-byte settings cannot affect allocation. */
         gles_texture_begin();
         glTexImage2D(target, level, host_internal, w, h, 0, format, type, NULL);
-        if (gles_texture_end(target, level, (GLESPVRTCLevel){0})) return -1;
+        GLESPVRTCLevel image = {0};
+        if (pvrtc_format) image = (GLESPVRTCLevel){ w, h, pvrtc_format, GLES_PVRTC_RGBA8 };
+        if (gles_texture_end(target, level, image)) return -1;
         w = MAX(w / 2, 1u); h = MAX(h / 2, 1u);
     }
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
