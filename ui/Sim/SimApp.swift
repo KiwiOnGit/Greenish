@@ -72,6 +72,9 @@ final class MockBackend: EmulatorBackend {
     // Fake jailbreak: 3 s download, then done.
     private var jbT: Date?
     func jailbreak() { jbT = Date() }
+    private var smQueued = false
+    func safeMode() { smQueued = true }
+    func safeModePending() -> Bool { smQueued }
     func jailbreakPoll() -> (state: Int, progress: Double, message: String) {
         guard let jbT else { return (0, 0, "") }
         let t = Date().timeIntervalSince(jbT)

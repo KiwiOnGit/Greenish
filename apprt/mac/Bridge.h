@@ -35,4 +35,6 @@ bool purplish_install_ipa(const char* path);    // queue an IPA (moved from path
 bool purplish_install_refusal(char* buf, size_t n); // why the last purplish_install_ipa said no (false: no reason)
 void purplish_jailbreak(void);                  // Settings > Jailbreak (Cydia bootstrap into the overlay)
 int purplish_jailbreak_poll(double* progress, char* buf, size_t n);
+void purplish_safe_mode(void);                 // Settings > Restart in Safe Mode: Substrate loads no tweaks in SpringBoard at the next start
+bool purplish_safe_mode_pending(void);         // queued, iOS not started since
 int purplish_install_poll(char* buf, size_t n); // IPAs waiting; buf = guest status line

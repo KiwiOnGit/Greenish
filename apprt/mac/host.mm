@@ -271,6 +271,7 @@ static std::string g_boot_pkg, g_boot_ov;
 static std::mutex g_erase_mu;
 static void erase_overlay_now(void);
 static void jailbreak_overlay_now(void);
+static void safemode_overlay_now(void);
 
 // Erase iPhone (UI). Never boots iOS. Returns 1 = iOS is being powered off (erased while off), 0 = not running.
 extern "C" int purplish_erase_ios(void) {
@@ -618,6 +619,7 @@ extern "C" int ios_user_reboot_hook(int howto) {
     }
     erase_overlay_now();
     jailbreak_overlay_now();
+    safemode_overlay_now();
     if (!g_boot_ov.empty()) {
         clean_overlay(g_boot_ov);
         if (seed_app_installer(g_boot_pkg, g_boot_ov)) {
@@ -729,6 +731,30 @@ extern "C" int purplish_jailbreak_poll(double* progress, char* buf, size_t n) {
     return s;
 }
 
+// ---- Safe Mode (Settings > Restart in Safe Mode, jailbroken only) ----
+// Substrate's own crash marker (ipsw::queue_substrate_safe_mode), written into the overlay while iOS is down like
+// the jailbreak (flag .safemode): now if iOS is off, else iOS restarts for it, else at the next start. SpringBoard then
+// starts without tweaks, so a tweak that breaks it (without crashing it) can be removed in Cydia.
+static std::string safemode_flag(void) { return state_dir() + "/.safemode"; }
+static void safemode_overlay_now(void) {
+    std::lock_guard<std::mutex> elk(g_erase_mu);
+    if (g_boot_ov.empty() || access(safemode_flag().c_str(), F_OK) != 0) return;
+    if (ipsw::queue_substrate_safe_mode(g_boot_ov)) LOG("Safe Mode: SpringBoard starts without tweaks");
+    else LOG("Safe Mode: could not write the Substrate marker in %s", g_boot_ov.c_str());
+    unlink(safemode_flag().c_str());
+}
+
+extern "C" void purplish_safe_mode(void) {
+    touch_file(safemode_flag());
+    int ph = g_ui_phase.load();
+    if (g_boot_ov.empty()) { LOG("Safe Mode: applied when iOS starts"); return; }
+    if (ph == UI_OFF) { safemode_overlay_now(); return; }
+    if ((ph == UI_BOOTING || ph == UI_PRIMING) && ios_user_request_reboot(0)) LOG("Safe Mode: restarting iOS");
+    else LOG("Safe Mode: applied when iOS next starts");
+}
+
+extern "C" bool purplish_safe_mode_pending(void) { return access(safemode_flag().c_str(), F_OK) == 0; }
+
 extern "C" void purplish_on_first_frame(void) { LOG("first frame"); }   // display_macapp.mm hook
 
 // ---- emulator thread ----
@@ -755,6 +781,7 @@ static void* emu_thread(void*) {
     if (!prepare_package(pkg, ovp)) { g_ui_phase = UI_FAILED; return nullptr; }
     g_boot_pkg = pkg; g_boot_ov = ovp;
     jailbreak_overlay_now();
+    safemode_overlay_now();
     if (seed_app_installer(pkg, ovp)) {
         std::lock_guard<std::mutex> lk(g_ipa_mu);
         g_overlay = ovp;
@@ -875,6 +902,7 @@ extern "C" int purplish_delete_package(const char* profile, bool user_only) {
         unlink((dir + "/overlay.primed").c_str());
         unlink((dir + "/.erase").c_str());
         unlink((dir + "/.jailbreak").c_str());
+        unlink((dir + "/.safemode").c_str());
         LOG("Storage: user data of %s erased", profile);
     } else {
         storage_remove_tree(dir);

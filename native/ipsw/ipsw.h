@@ -140,5 +140,9 @@ bool overlay_jailbroken(const std::string& overlay);   // Cydia.app is in the ov
 // Overlays unpacked before the set-user-ID marks existed: mark the bootstrap's setuid files (login, su, cydo)
 // that the host stripped. Once per overlay (<overlay>/.ios-user-suid-bootstrap); iOS must be down.
 void repair_setuid_marks(const std::string& tarball, const std::string& overlay);
+// Substrate safe mode at the next SpringBoard start: writes the marker its loader (DarwinLoader.cpp MSInitialize) leaves
+// when SpringBoard crashes, /var/mobile/Library/Preferences/com.saurik.mobilesubstrate.dat. The loader deletes it and
+// loads no tweaks in SpringBoard, so a bad tweak can be removed in Cydia. iOS must be down. False if it cannot be written.
+bool queue_substrate_safe_mode(const std::string& overlay);
 
 } // namespace ipsw

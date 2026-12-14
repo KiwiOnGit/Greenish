@@ -71,6 +71,8 @@ final class DeviceBackend: EmulatorBackend {
     }
     func resetPrecompile() { purplish_pcache_reset() }
     func jailbreak() { purplish_jailbreak() }
+    func safeMode() { purplish_safe_mode() }
+    func safeModePending() -> Bool { purplish_safe_mode_pending() }
     func jailbreakPoll() -> (state: Int, progress: Double, message: String) {
         var buf = [CChar](repeating: 0, count: 512)
         var p = 0.0

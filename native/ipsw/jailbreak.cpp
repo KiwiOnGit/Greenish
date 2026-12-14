@@ -255,6 +255,19 @@ bool overlay_jailbroken(const std::string& overlay) {
     return lstat((overlay + "/Applications/Cydia.app/Info.plist").c_str(), &st) == 0;
 }
 
+bool queue_substrate_safe_mode(const std::string& overlay) {
+    // /var is a symlink to private/var in rootfs; the overlay keeps the real path. Folders the overlay lacks are
+    // made host-owned like any rootfs copy-up; a booted overlay already has Preferences.
+    std::string dir = overlay + "/private/var/mobile/Library/Preferences";
+    std::string p;
+    for (size_t i = overlay.size() + 1; i <= dir.size(); i++)
+        if (i == dir.size() || dir[i] == '/') { p = dir.substr(0, i); mkdir(p.c_str(), 0755); }
+    int fd = open((dir + "/com.saurik.mobilesubstrate.dat").c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+}
+
 // Unpack one tar into the overlay. replace: a later package over the bootstrap (symlinks replace files).
 static std::string unpack_tar(const std::vector<uint8_t>& tar, const Layers& L, const JailbreakOptions& o, JailbreakResult& R,
                               bool replace, const std::function<void(uint64_t, uint64_t)>& progress) {

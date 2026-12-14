@@ -211,6 +211,8 @@ struct DeviceOptionsSection: View {
     @State private var infoReset = false
     @State private var infoErase = false
     @State private var confirmJB = false
+    @State private var confirmSafe = false
+    @State private var infoSafe = false
     @State private var infoPrecompile = false
     @State private var infoFinger = false
 
@@ -226,6 +228,8 @@ struct DeviceOptionsSection: View {
         case .pending: return up ? "Restarting iOS to install Cydia…" : "Cydia is installed when iOS \(m.osVersion) starts."
         case .installing: return String(format: "Installing Cydia: %.0f%%", m.jailbreakProgress * 100)
         case .failed: return "Jailbreak failed: \(m.jailbreakError)"
+        case .done where m.safeModeQueued:
+            return up ? "Restarting iOS in Safe Mode…" : "SpringBoard starts without tweaks the next time iOS \(m.osVersion) starts."
         default: return nil
         }
     }
@@ -258,6 +262,17 @@ struct DeviceOptionsSection: View {
                 }
             }
             .disabled(!(m.jailbreak == .none || m.jailbreak == .failed))
+            if m.jailbreak == .done {
+                Button { if !m.safeModeQueued { confirmSafe = true } } label: {
+                    HStack {
+                        Label("Restart in Safe Mode", systemImage: "shield.lefthalf.filled").opacity(m.safeModeQueued ? 0.4 : 1)
+                        Spacer()
+                        if m.safeModeQueued { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                        Button { infoSafe = true } label: { Image(systemName: "info.circle") }
+                            .buttonStyle(.borderless)
+                    }
+                }
+            }
             if m.touchID {
                 Toggle(isOn: $m.fingerKnown) {
                     HStack {
@@ -316,6 +331,17 @@ struct DeviceOptionsSection: View {
         } message: {
             Text(up ? "iOS \(m.osVersion) turns off and all its settings and data are deleted."
                     : "All settings and data in iOS \(m.osVersion) are deleted.")
+        }
+        .alert("Safe Mode", isPresented: $infoSafe) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Starts SpringBoard once with no tweaks (Substrate safe mode), like after a tweak crashes it. Open Cydia and remove the tweak that broke things, then tap Exit Safe Mode in the status bar, or restart iOS.")
+        }
+        .alert("Restart in Safe Mode?", isPresented: $confirmSafe) {
+            Button("Restart") { m.restartInSafeMode() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(up ? "iOS \(m.osVersion) restarts with no tweaks loaded in SpringBoard." : "iOS \(m.osVersion) starts with no tweaks loaded in SpringBoard.")
         }
         .alert("Jailbreak \(m.device.kind)?", isPresented: $confirmJB) {
             Button("Jailbreak") { m.startJailbreak() }

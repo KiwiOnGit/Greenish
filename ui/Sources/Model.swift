@@ -116,6 +116,8 @@ protocol EmulatorBackend: AnyObject {
     func poll() -> (phase: Int, status: String, frames: UInt64)
     func jailbreak()    // Cydia bootstrap into iOS's data (download, then iOS restarts for it if it runs)
     func jailbreakPoll() -> (state: Int, progress: Double, message: String)   // state: JailbreakState raw value
+    func safeMode()     // Substrate safe mode at the next SpringBoard start (iOS restarts for it if it runs)
+    func safeModePending() -> Bool   // queued, iOS not started since
     func setUpscale(mode: Int, stops: Float)   // native/host/upscale.mm: 0 smooth, 1 FSR; stops 0 = sharpest
     /// Precompiled system code (iOS 8+, native/cpu/jit_pcache.cpp): iPhone only.
     var hasPrecompile: Bool { get }
@@ -323,6 +325,12 @@ final class EmuModel: ObservableObject {
     @Published var jailbreakError = ""
     func startJailbreak() {
         backend.jailbreak()
+        tick()
+    }
+    /// Settings > Restart in Safe Mode (jailbroken): SpringBoard starts once without tweaks, to remove a bad one in Cydia.
+    @Published var safeModeQueued = false
+    func restartInSafeMode() {
+        backend.safeMode()
         tick()
     }
     @Published var settingsChanged = false
@@ -646,6 +654,8 @@ final class EmuModel: ObservableObject {
         if js != jailbreak { jailbreak = js }
         if abs(jb.progress - jailbreakProgress) >= 0.01 || (jb.progress == 0) != (jailbreakProgress == 0) { jailbreakProgress = jb.progress }
         if jb.message != jailbreakError { jailbreakError = jb.message }
+        let sm = backend.safeModePending()
+        if sm != safeModeQueued { safeModeQueued = sm }
         // iOS is on (booting or running): the phone is shown once per boot; after that Show iPhone brings it back.
         if (ph == .booting || ph == .running) && !autoShown {
             autoShown = true
