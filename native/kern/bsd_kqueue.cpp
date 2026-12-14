@@ -77,7 +77,12 @@ struct SoftKnote {
 // Without this a pipe read end that a forked child still held kept firing EV_EOF into launchd with
 // the udata of a job it had already freed (use after free: "pointer being freed/reallocated was
 // not allocated" aborts in launchd).
-struct FdReg { int gfd; int16_t filter; int hfd; };
+// It also keeps the knote's last registration (flags, fflags, data, udata, enabled), so the knote can be
+// put back when the host file under hfd is swapped (kq_host_fd_replaced).
+struct FdReg {
+    int gfd; int16_t filter; int hfd;
+    uint16_t flags = 0; uint32_t fflags = 0; int64_t data = 0; uint64_t udata = 0; bool enabled = true;
+};
 // Filters whose ident is a file descriptor (translated guest <-> host). EVFILT_SOCK (-13): socket state
 // (connected, reset, closed...); iOS 8 CFNetwork arms it on every TCP socket and drops the connection if it fails.
 inline bool fd_filter(int16_t f) { return f == EVFILT_READ || f == EVFILT_WRITE || f == EVFILT_VNODE || (f == -13 && profile::ios8plus()); }
@@ -393,9 +398,17 @@ Ret sys_kevent_impl(Kernel& k, uint32_t* a, bool k64) {
             auto& regs = g_kqs[kqfd].regs;
             auto it = std::find_if(regs.begin(), regs.end(), [&](const FdReg& r) { return r.gfd == (int)(uint32_t)c.ident && r.filter == c.filter; });
             if (c.flags & EV_DELETE) { if (it != regs.end()) regs.erase(it); }
-            else if (!err && (c.flags & EV_ADD)) {
-                if (it == regs.end()) regs.push_back(FdReg{(int)(uint32_t)c.ident, c.filter, (int)ident});
-                else it->hfd = (int)ident;
+            else if (!err) {
+                if (it == regs.end() && (c.flags & EV_ADD)) { regs.push_back(FdReg{(int)(uint32_t)c.ident, c.filter, (int)ident}); it = regs.end() - 1; }
+                if (it != regs.end()) {
+                    it->hfd = (int)ident;
+                    it->flags = c.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH);
+                    it->fflags = c.fflags;
+                    it->data = c.data;
+                    it->udata = c.udata;
+                    if (c.flags & EV_DISABLE) it->enabled = false;
+                    else if (c.flags & (EV_ENABLE | EV_ADD)) it->enabled = true;
+                }
             }
         }
         if ((err || (c.flags & EV_RECEIPT)) && !emit(GKevent{c.ident, c.filter, (uint16_t)EV_ERROR, 0, err, c.udata}, err)) break;
@@ -580,6 +593,22 @@ void kq_fd_closed(FdTable* fdt, int gfd, int hostfd) {
             hostio::kevent(fd, &d, 1, nullptr, 0, nullptr);
         }
     }
+}
+
+int kq_host_fd_replaced(int hostfd) {
+    std::lock_guard<std::mutex> g(g_mu);
+    int n = 0;
+    for (auto& [fd, kq] : g_kqs)
+        for (auto& r : kq.regs) {
+            if (r.hfd != hostfd) continue;
+            // dup2 closed the old file, which took its knotes with it. A dup sharing this host fd and filter
+            // registers the same knote: the last registration wins, as it does on the host.
+            struct kevent ev;
+            EV_SET(&ev, (uintptr_t)r.hfd, r.filter, EV_ADD | r.flags | (r.enabled ? 0 : EV_DISABLE), r.fflags, r.data,
+                   (void*)(uintptr_t)r.udata);
+            if (hostio::kevent(fd, &ev, 1, nullptr, 0, nullptr) == 0) n++;
+        }
+    return n;
 }
 
 void kq_post_signal(Task& t, int sig) {

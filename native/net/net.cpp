@@ -1079,6 +1079,39 @@ void log_connect(int pid, const void* sa, unsigned len, int r, int err) {
             r < 0 && err != EINPROGRESS ? strerror(err) : "ok");
 }
 
+// A new UDP socket in place of defunct host fd `hfd` (bound to `ss`): Failed = nothing changed; Unbound = the
+// fd now names a fresh socket but the bind failed (port still held); Rebuilt = bound (and reconnected) as before.
+// dup2 closes the old file, which takes its host knotes with it (caller re-arms them).
+enum class Revive { Failed, Unbound, Rebuilt };
+static Revive revive_udp(int hfd, int dom, const sockaddr_storage& ss, socklen_t sl) {
+    sockaddr_storage peer{};
+    socklen_t pl = sizeof peer;
+    bool connected = getpeername(hfd, (sockaddr*)&peer, &pl) == 0;
+    int fl = fcntl(hfd, F_GETFL), fdfl = fcntl(hfd, F_GETFD);
+    // Options the guest may have set; a defunct socket may refuse to report one: then it keeps the default.
+    struct Opt { int level, name, val; bool have; };
+    Opt opts[] = {{SOL_SOCKET, SO_REUSEADDR}, {SOL_SOCKET, SO_REUSEPORT}, {SOL_SOCKET, SO_BROADCAST},
+                  {SOL_SOCKET, SO_RCVBUF}, {SOL_SOCKET, SO_SNDBUF}, {SOL_SOCKET, SO_NOSIGPIPE}};
+    for (auto& o : opts) {
+        socklen_t l = sizeof o.val;
+        o.have = getsockopt(hfd, o.level, o.name, &o.val, &l) == 0;
+    }
+    int s = socket(dom, SOCK_DGRAM, IPPROTO_UDP);
+    if (s < 0) return Revive::Failed;
+    for (auto& o : opts)
+        if (o.have) setsockopt(s, o.level, o.name, &o.val, sizeof o.val);
+    if (dup2(s, hfd) < 0) { close(s); return Revive::Failed; }
+    close(s);
+    if (fl >= 0) fcntl(hfd, F_SETFL, fl);
+    if (fdfl >= 0) fcntl(hfd, F_SETFD, fdfl);
+    if (bind(hfd, (const sockaddr*)&ss, sl) < 0) {
+        fprintf(stderr, "[net] resume: rebind fd %d failed: %s\n", hfd, strerror(errno));
+        return Revive::Unbound;
+    }
+    if (connected) connect(hfd, (const sockaddr*)&peer, pl);
+    return Revive::Rebuilt;
+}
+
 void network_resume(kern::Kernel& k) {
     if (!enabled()) return;
     {
@@ -1086,17 +1119,23 @@ void network_resume(kern::Kernel& k) {
         if (g_follow) refresh_dns_locked(true);
     }
     // iOS defuncts a suspended app's sockets (TN2277): every call on one then fails (EPIPE / ENOTCONN, xnu
-    // SOF_DEFUNCT). Guest daemons are not suspended on a real device, so they do not expect it. Log them.
+    // SOF_DEFUNCT), and its read filter reports EV_EOF forever. Guest daemons are not suspended on a real device,
+    // so they do not expect it: mediaserverd's UDP read source (port 3721) then spun its GCD workers at ~85% of
+    // a core on the Home screen. A bound UDP socket is rebuilt in place (same host fd, address, peer, flags,
+    // options) and the guest's knotes on it registered again. TCP stays defunct: a reset connection looks the
+    // same on a device and apps close it. Unbound datagram sockets (port 0) are left alone too: their protocol
+    // (UDP or ICMP) cannot be read back.
 #ifndef SO_ISDEFUNCT
 #define SO_ISDEFUNCT 0x1101   // xnu sys/socket.h (private)
 #endif
-    int total = 0;
+    int total = 0, revived = 0;
     std::lock_guard<std::mutex> lk(k.ipc.mu);
     for (auto& tp : k.tasks) {
         kern::Task& t = *tp;
         if (t.zombie) continue;
         std::string what;
         int n = 0;
+        std::vector<int> rearm;   // host fds rebuilt: knotes go back after fds.mu is dropped
         {
             std::lock_guard<std::mutex> fg(t.fds.mu);
             for (size_t gfd = 0; gfd < t.fds.v.size(); gfd++) {
@@ -1109,20 +1148,39 @@ void network_resume(kern::Kernel& k) {
                 if (getsockname(f->fd, (sockaddr*)&ss, &sl) < 0 || (ss.ss_family != AF_INET && ss.ss_family != AF_INET6)) continue;
                 dom = ss.ss_family;
                 l = sizeof isdef;
-                if (getsockopt(f->fd, SOL_SOCKET, SO_ISDEFUNCT, &isdef, &l) < 0 || !isdef) continue;
+                // Debug (IOSUSER_NET_FAKE_DEFUNCT=1): treat every bound UDP socket as defunct, to test the rebuild on a
+                // host that never defuncts (macOS).
+                static const bool fake = getenv("IOSUSER_NET_FAKE_DEFUNCT") != nullptr;
+                if (getsockopt(f->fd, SOL_SOCKET, SO_ISDEFUNCT, &isdef, &l) < 0) continue;
+                if (fake && !isdef) {
+                    int ty = 0;
+                    socklen_t tl = sizeof ty;
+                    getsockopt(f->fd, SOL_SOCKET, SO_TYPE, &ty, &tl);
+                    isdef = ty == SOCK_DGRAM;
+                }
+                if (!isdef) continue;
                 l = sizeof type;
                 getsockopt(f->fd, SOL_SOCKET, SO_TYPE, &type, &l);
                 unsigned port = dom == AF_INET ? ntohs(((sockaddr_in*)&ss)->sin_port) : ntohs(((sockaddr_in6*)&ss)->sin6_port);
-                char b[48];
-                snprintf(b, sizeof b, " fd %zu %s/%u", gfd, type == SOCK_DGRAM ? "udp" : type == SOCK_STREAM ? "tcp" : "?", port);
+                const char* fix = "";
+                if (type == SOCK_DGRAM && port && std::find(rearm.begin(), rearm.end(), f->fd) == rearm.end()) {
+                    Revive r = revive_udp(f->fd, dom, ss, sl);
+                    fix = r == Revive::Rebuilt ? " rebuilt" : r == Revive::Unbound ? " rebuilt unbound" : " rebuild failed";
+                    if (r != Revive::Failed) { rearm.push_back(f->fd); revived += r == Revive::Rebuilt; }
+                }
+                char b[64];
+                snprintf(b, sizeof b, " fd %zu %s/%u%s", gfd, type == SOCK_DGRAM ? "udp" : type == SOCK_STREAM ? "tcp" : "?", port, fix);
                 if (n < 8) what += b;
                 n++;
             }
         }
-        if (n) fprintf(stderr, "[net] resume: pid %d (%s): %d defunct socket(s):%s%s\n", t.pid, t.exe.c_str(), n, what.c_str(), n > 8 ? " ..." : "");
+        int knotes = 0;
+        for (int h : rearm) knotes += kern::kq_host_fd_replaced(h);
+        if (n) fprintf(stderr, "[net] resume: pid %d (%s): %d defunct socket(s):%s%s%s\n", t.pid, t.exe.c_str(), n, what.c_str(), n > 8 ? " ..." : "",
+                       rearm.empty() ? "" : (" knotes re-armed " + std::to_string(knotes)).c_str());
         total += n;
     }
-    fprintf(stderr, "[net] resume: %d defunct guest socket(s)\n", total);
+    fprintf(stderr, "[net] resume: %d defunct guest socket(s), %d UDP rebuilt\n", total, revived);
 }
 
 }  // namespace net

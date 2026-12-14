@@ -232,6 +232,8 @@ bool kern_proc_sysctl(Kernel& k, const int* mib, uint32_t namelen, std::vector<u
 void kqueue_closed(int fd);
 Ret sys_kevent64_ios6(Kernel& k, const uint32_t* a);
 void kq_fd_closed(FdTable* fdt, int gfd, int hostfd);   // guest fd closed: drop its host knotes
+// Host fd now names a new host file (dup2 over it, net::network_resume): register the guest's knotes on it again.
+int kq_host_fd_replaced(int hostfd);
 // Synthetic knotes (kern/bsd_kqueue.cpp), Ipc::mu held.
 void kq_post_signal(Task& t, int sig);
 void kq_post_proc(int pid, uint32_t note, int32_t data);
