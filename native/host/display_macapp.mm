@@ -4,6 +4,8 @@
 // (the app owns the AppKit loop). Mouse = one finger; Option-drag = two-finger pinch mirrored around the centre,
 // Option+Shift-drag = two-finger pan (as display.mm). Headless mode never touches AppKit.
 #import <AppKit/AppKit.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -200,10 +202,55 @@ public:
 
 static DisplayImpl* g_display = nullptr;
 
+// MacBook battery -> guest IOPMPowerSource (status bar level and charging bolt), as the iPhone app's UIDevice feed
+// (display_ios.mm). A Mac with no internal battery sends nothing: the guest keeps its full, plugged-in battery.
+static void battery_update(void*) {
+    static dispatch_queue_t bq = dispatch_queue_create("purplish.battery", DISPATCH_QUEUE_SERIAL);
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return;
+    CFArrayRef list = IOPSCopyPowerSourcesList(info);
+    for (CFIndex i = 0, n = list ? CFArrayGetCount(list) : 0; i < n; i++) {
+        CFDictionaryRef ps = IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(list, i));
+        if (!ps) continue;
+        CFStringRef type = (CFStringRef)CFDictionaryGetValue(ps, CFSTR(kIOPSTypeKey));
+        if (!type || CFStringCompare(type, CFSTR(kIOPSInternalBatteryType), 0) != kCFCompareEqualTo) continue;
+        int cur = 0, max = 0;
+        CFNumberRef c = (CFNumberRef)CFDictionaryGetValue(ps, CFSTR(kIOPSCurrentCapacityKey));
+        CFNumberRef m = (CFNumberRef)CFDictionaryGetValue(ps, CFSTR(kIOPSMaxCapacityKey));
+        if (!c || !m || !CFNumberGetValue(c, kCFNumberIntType, &cur) || !CFNumberGetValue(m, kCFNumberIntType, &max) || max <= 0) break;
+        int pct = std::clamp((int)lround(cur * 100.0 / max), 0, 100);
+        CFStringRef st = (CFStringRef)CFDictionaryGetValue(ps, CFSTR(kIOPSPowerSourceStateKey));
+        bool external = st && CFStringCompare(st, CFSTR(kIOPSACPowerValue), 0) == kCFCompareEqualTo;
+        CFBooleanRef ch = (CFBooleanRef)CFDictionaryGetValue(ps, CFSTR(kIOPSIsChargingKey));
+        bool charging = ch && CFBooleanGetValue(ch) && pct < 100;
+        static bool logged;
+        if (!logged) { logged = true; fprintf(stderr, "[host] battery: %d%%%s%s\n", pct, charging ? " charging" : "", external ? " on AC" : ""); }
+        dispatch_async(bq, ^{   // takes the kernel IPC lock
+            if (g_display && g_display->cb.battery) g_display->cb.battery(pct, charging, external);
+        });
+        break;
+    }
+    if (list) CFRelease(list);
+    CFRelease(info);
+}
+static void start_battery() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static bool once;
+        if (once) return;
+        once = true;
+        if (CFRunLoopSourceRef src = IOPSNotificationCreateRunLoopSource(battery_update, nullptr)) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
+            CFRelease(src);
+        }
+        battery_update(nullptr);
+    });
+}
+
 std::unique_ptr<Display> Display::create(int width, int height, const std::string&, DisplayCallbacks cb, bool headless) {
     auto d = std::make_unique<DisplayImpl>(width, height, std::move(cb), headless);
     if (!headless) g_display = d.get();
     if (!headless) gps::set_host_start(start_location);   // host CoreLocation for the guest's GPS (host/location.mm)
+    if (!headless && d->cb.battery) start_battery();
     return d;
 }
 
@@ -218,9 +265,55 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)e { return YES; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
-- (void)mouseDown:(NSEvent*)e { if (host::g_display) host::g_display->mouse(e, host::TouchPhase::Began); }
-- (void)mouseDragged:(NSEvent*)e { if (host::g_display) host::g_display->mouse(e, host::TouchPhase::Moved); }
-- (void)mouseUp:(NSEvent*)e { if (host::g_display) host::g_display->mouse(e, host::TouchPhase::Ended); }
+// The whole view is the touch screen: a fingertip-sized circle pointer (same look as ui/Sources TouchCursor).
+// Pressed: shrinks a little and fills in, with a short linear transition both ways (as ui/Sources TouchCursor).
+static constexpr int kTouchSteps = 8;
+static NSCursor* touch_frame(int i) {
+    static NSCursor* frames[kTouchSteps + 1];
+    if (!frames[i]) {
+        CGFloat k = (CGFloat)i / kTouchSteps, d = 30, inset = 2 + 3 * k;   // same image size: hot spot stays centred
+        NSImage* img = [NSImage imageWithSize:NSMakeSize(d, d) flipped:NO drawingHandler:^BOOL(NSRect r) {
+            NSBezierPath* c = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(r, inset, inset)];
+            [[NSColor colorWithWhite:1 alpha:0.22 + 0.33 * k] setFill]; [c fill];
+            [[NSColor colorWithWhite:0 alpha:0.45] setStroke]; c.lineWidth = 3; [c stroke];
+            [[NSColor colorWithWhite:1 alpha:0.95] setStroke]; c.lineWidth = 1.5; [c stroke];
+            return YES;
+        }];
+        frames[i] = [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(d / 2, d / 2)];
+    }
+    return frames[i];
+}
+static double g_touch_level = 0, g_touch_target = 0;
+static NSTimer* g_touch_timer;
+static NSCursor* touch_cursor_now() { return touch_frame((int)lround(g_touch_level * kTouchSteps)); }
+static void touch_press(bool down, bool over) {
+    g_touch_target = down ? 1 : 0;
+    if (!over) { g_touch_level = 0; [g_touch_timer invalidate]; g_touch_timer = nil; [NSCursor.arrowCursor set]; return; }
+    [touch_cursor_now() set];
+    if (g_touch_timer) return;
+    const double dt = 1.0 / 120, step = dt / 0.12;
+    g_touch_timer = [NSTimer timerWithTimeInterval:dt repeats:YES block:^(NSTimer* t) {
+        g_touch_level = g_touch_target > g_touch_level ? std::min(g_touch_target, g_touch_level + step)
+                                                       : std::max(g_touch_target, g_touch_level - step);
+        [touch_cursor_now() set];
+        if (g_touch_level == g_touch_target) { [t invalidate]; g_touch_timer = nil; }
+    }];
+    [NSRunLoop.mainRunLoop addTimer:g_touch_timer forMode:NSRunLoopCommonModes];   // runs while the mouse is held
+}
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:touch_frame(0)]; }
+- (void)mouseDown:(NSEvent*)e {
+    touch_press(true, true);
+    if (host::g_display) host::g_display->mouse(e, host::TouchPhase::Began);
+}
+- (void)mouseDragged:(NSEvent*)e {
+    [touch_cursor_now() set];
+    if (host::g_display) host::g_display->mouse(e, host::TouchPhase::Moved);
+}
+- (void)mouseUp:(NSEvent*)e {
+    if (host::g_display) host::g_display->mouse(e, host::TouchPhase::Ended);
+    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    touch_press(false, NSPointInRect(p, self.bounds));
+}
 @end
 
 // Hardware buttons from the app's drawn phone and menus: 0 Home, 1 Power, 2 Volume up, 3 Volume down,
@@ -246,6 +339,18 @@ extern "C" void purplish_touch(int phase, int x, int y) {
     else if (host::g_display->cb.touch) host::g_display->cb.touch((host::TouchPhase)phase, x, y);
 }
 // Screenshot of the latest frame (640x960 PNG, written on a utility queue). False when no display yet.
+// Multitouch from the 3D phone's display (Option-drag: a mirrored second finger, as the 2D view): the fingers that
+// changed in one mouse event, as one HID frame. Same layout as apprt/mac/Bridge.h and display_ios.mm.
+extern "C" {
+typedef struct { uint64_t id; int32_t phase, x, y; } PurplishTouch;   // phase 0 began, 1 moved, 2 ended
+}
+extern "C" void purplish_touches(const PurplishTouch* t, int n) {
+    if (!host::g_display || n <= 0) return;
+    std::vector<host::TouchPoint> pts;
+    for (int i = 0; i < n; i++) pts.push_back({t[i].id, (host::TouchPhase)t[i].phase, t[i].x, t[i].y});
+    if (host::g_display->cb.touches) host::g_display->cb.touches(pts);
+    else if (host::g_display->cb.touch) host::g_display->cb.touch(pts[0].phase, pts[0].x, pts[0].y);
+}
 extern "C" bool purplish_save_png(const char* path) {
     return host::g_display && host::g_display->savePNG(path);
 }

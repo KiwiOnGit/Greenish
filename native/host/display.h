@@ -40,7 +40,7 @@ struct DisplayCallbacks {
     std::function<void(Button, bool down)> button;
     std::function<void(const MotionSample&)> motion;   // iPhone app only (CoreMotion); never called on the Mac
     double vsyncHz = 60;   // guest panel rate; the iPhone app's display link follows it (experimental 120 Hz)
-    // iPhone app only (UIDevice): percent 0..100, charging, on external power. Off the main thread.
+    // Host apps (iPhone: UIDevice; Mac: IOPowerSources): percent 0..100, charging, on external power. Off the main thread.
     std::function<void(int percent, bool charging, bool external)> battery;
     std::function<void()> closed;  // window closed / app quitting
 };

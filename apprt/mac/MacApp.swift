@@ -27,6 +27,10 @@ final class MacBackend: EmulatorBackend {
     }
     func deletePackage(_ profile: String, userOnly: Bool) -> Bool { purplish_delete_package(profile, userOnly) != 0 }
     func touch(phase: Int, x: Int, y: Int) { purplish_touch(Int32(phase), Int32(x), Int32(y)) }
+    func touches(_ t: [ScreenTouch]) {
+        let c = t.map { PurplishTouch(id: $0.id, phase: Int32($0.phase), x: Int32($0.x), y: Int32($0.y)) }
+        c.withUnsafeBufferPointer { purplish_touches($0.baseAddress, Int32($0.count)) }
+    }
     func setUpscale(mode: Int, stops: Float) { purplish_set_upscale(Int32(mode), stops) }
     func openJITHelper() { purplish_open_jit_helper() }
     func start() { purplish_start() }
@@ -49,6 +53,14 @@ final class MacBackend: EmulatorBackend {
     func jailbreak() { purplish_jailbreak() }
     func safeMode() { purplish_safe_mode() }
     func safeModePending() -> Bool { purplish_safe_mode_pending() }
+    var hasPrecompile: Bool { true }
+    func setPrecompile(_ on: Bool) { purplish_pcache_set_enabled(on) }
+    func precompileInfo() -> (bytes: Int64, state: Int) {
+        var st: Int32 = 0
+        let b = purplish_pcache_info(&st)
+        return (b, Int(st))
+    }
+    func resetPrecompile() { purplish_pcache_reset() }
     func jailbreakPoll() -> (state: Int, progress: Double, message: String) {
         var buf = [CChar](repeating: 0, count: 512)
         var p = 0.0

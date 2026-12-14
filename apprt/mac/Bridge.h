@@ -19,6 +19,8 @@ void purplish_set_screen_shown(bool on);        // false: 2D screen view hidden 
 bool purplish_package_dir(const char* profile, char* buf, int n);   // a profile's iOS package dir (may not exist)
 int purplish_delete_package(const char* profile, bool user_only);   // another (not picked) iOS: user data or all; 1 = done
 void purplish_touch(int phase, int x, int y);   // one finger, screen pixels: 0 began, 1 moved, 2 ended
+typedef struct { uint64_t id; int32_t phase, x, y; } PurplishTouch;   // one finger; id stable while it is down
+void purplish_touches(const PurplishTouch* t, int n);   // multitouch: the changed fingers of one event, one HID frame
 bool purplish_save_png(const char* path);       // screenshot of the latest frame
 void purplish_host_launch(void);                // apprt/mac/host.mm: start the emulator thread (once)
 const char* purplish_state_dir(void);           // ~/Library/Application Support/Purplish
@@ -38,3 +40,6 @@ int purplish_jailbreak_poll(double* progress, char* buf, size_t n);
 void purplish_safe_mode(void);                 // Settings > Restart in Safe Mode: Substrate loads no tweaks in SpringBoard at the next start
 bool purplish_safe_mode_pending(void);         // queued, iOS not started since
 int purplish_install_poll(char* buf, size_t n); // IPAs waiting; buf = guest status line
+void purplish_pcache_set_enabled(bool on);      // apprt/mac/host.mm: precompiled system code on/off from the next start
+int64_t purplish_pcache_info(int* state);       // bytes on disk; state 0 none, 1 ready, 2 recording now
+void purplish_pcache_reset(void);               // deletes it (a recording stops); the next start records it again

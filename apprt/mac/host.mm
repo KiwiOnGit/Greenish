@@ -755,7 +755,45 @@ extern "C" void purplish_safe_mode(void) {
 
 extern "C" bool purplish_safe_mode_pending(void) { return access(safemode_flag().c_str(), F_OK) == 0; }
 
+// ---- Precompiled system code (native/cpu/jit_pcache.cpp), device section of Settings (as apprt/ios/main.mm) ----
+namespace cpu { bool jit_pcache_recording(); void jit_pcache_discard(); }
+static const bool g_pcache_user_env = getenv("IOSUSER_JIT_PCACHE") != nullptr;   // set by hand: left alone
+static std::atomic<int> g_pcache_on{-1};   // -1 = from purplish.env at launch
+static bool pcache_enabled() {
+    int v = g_pcache_on.load();
+    return v >= 0 ? v != 0 : env_or("PURPLISH_PCACHE", "0") != "0";
+}
+// Applies at the next iOS start (the UI also saves it to purplish.env for later launches).
+extern "C" void purplish_pcache_set_enabled(bool on) { g_pcache_on = on ? 1 : 0; LOG("Precompiled system code: %s from the next start", on ? "on" : "off"); }
+// Bytes on disk for the current device's package (the finished file, or the recording so far); state: 0 none,
+// 1 ready, 2 recording now.
+extern "C" int64_t purplish_pcache_info(int* state) {
+    struct stat st{};
+    const std::string pc = boot_pkg_dir() + "/jit.pcache";
+    if (cpu::jit_pcache_recording() && stat((pc + ".tmp").c_str(), &st) == 0) { *state = 2; return st.st_size; }
+    if (stat(pc.c_str(), &st) == 0) { *state = 1; return st.st_size; }
+    *state = 0;
+    return 0;
+}
+// Deletes it; a recording in progress stops. The next start records it again (if on).
+extern "C" void purplish_pcache_reset(void) {
+    if (g_boot_pkg == boot_pkg_dir()) cpu::jit_pcache_discard();
+    const std::string pc = boot_pkg_dir() + "/jit.pcache";
+    unlink(pc.c_str());
+    unlink((pc + ".tmp").c_str());
+    LOG("Precompiled system code deleted; the next start records it again");
+}
+
 extern "C" void purplish_on_first_frame(void) { LOG("first frame"); }   // display_macapp.mm hook
+
+// Fatal end of the run (native/main.cpp finish, JIT cache exhausted): show it, keep the app open for Share Log
+// (as apprt/ios/main.mm), instead of the app just vanishing.
+extern "C" bool ios_user_fatal_ui(void) { return true; }
+extern "C" void ios_user_fatal_hook(int code, const char* why) {
+    g_ui_phase = UI_FAILED;
+    LOG("iOS stopped: %s (code %d). Share Log from Settings, then quit Purplish and open it again.", why, code);
+    for (;;) pause();
+}
 
 // ---- emulator thread ----
 static void* emu_thread(void*) {
@@ -780,6 +818,17 @@ static void* emu_thread(void*) {
     std::string pkg, ovp;
     if (!prepare_package(pkg, ovp)) { g_ui_phase = UI_FAILED; return nullptr; }
     g_boot_pkg = pkg; g_boot_ov = ovp;
+    // Precompiled system code: the first boot records it into the package dir, later boots use it (off unless
+    // Settings turns it on; PURPLISH_PCACHE, read again at every boot).
+    if (!g_pcache_user_env) {
+        if (pcache_enabled()) {
+            const std::string pc = pkg + "/jit.pcache";
+            setenv("IOSUSER_JIT_PCACHE", pc.c_str(), 1);
+            LOG("Precompiled system code: %s", access(pc.c_str(), R_OK) == 0 ? "present (used if made by this build)" : "none yet (this boot records it)");
+        } else {
+            unsetenv("IOSUSER_JIT_PCACHE");
+        }
+    }
     jailbreak_overlay_now();
     safemode_overlay_now();
     if (seed_app_installer(pkg, ovp)) {
@@ -848,6 +897,8 @@ extern "C" void purplish_host_launch(void) {
         fclose(f);
     }
     if (env_or("PURPLISH_LOG", "") != "-") {
+        // Keep the last run's log (Share Log sends run.prev.log too, as on the iPhone): after a crash, reopen and share.
+        rename((g_base + "/run.log").c_str(), (g_base + "/run.prev.log").c_str());
         int fd = open((g_base + "/run.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
     }

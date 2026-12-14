@@ -46,7 +46,7 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MI
   -framework AppKit -framework SceneKit -framework Metal -framework QuartzCore -framework ImageIO -framework CoreText -framework CoreGraphics \
   -framework UniformTypeIdentifiers -framework AudioToolbox -framework CoreAudio \
   -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework CoreLocation \
-  -framework AVFoundation -framework Speech \
+  -framework AVFoundation -framework Speech -framework IOKit \
   -o "$APP/Contents/MacOS/Purplish"
 
 # 4. Resources: boot logo, iOS 6 GSCapabilities, guest GL override, IPA installer helpers, icon.

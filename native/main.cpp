@@ -659,7 +659,7 @@ int main(int argc, char** argv) {
         if (m.hasGyro) hidDev->motion(hid::Sensor::Gyro, m.gx, m.gy, m.gz);
         if (m.hasMag) hidDev->motion(hid::Sensor::Compass, m.mx, m.my, m.mz);
     };
-    dcb.battery = [](int pct, bool charging, bool external) {   // iPhone app: UIDevice battery
+    dcb.battery = [](int pct, bool charging, bool external) {   // host apps: UIDevice / IOPowerSources battery
         kern::iokit::set_host_battery(pct, charging, external);
     };
     dcb.button = [hidDev](host::Button b, bool down) {

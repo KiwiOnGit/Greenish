@@ -119,7 +119,7 @@ protocol EmulatorBackend: AnyObject {
     func safeMode()     // Substrate safe mode at the next SpringBoard start (iOS restarts for it if it runs)
     func safeModePending() -> Bool   // queued, iOS not started since
     func setUpscale(mode: Int, stops: Float)   // native/host/upscale.mm: 0 smooth, 1 FSR; stops 0 = sharpest
-    /// Precompiled system code (iOS 8+, native/cpu/jit_pcache.cpp): iPhone only.
+    /// Precompiled system code (native/cpu/jit_pcache.cpp): iPhone and Mac apps.
     var hasPrecompile: Bool { get }
     func setPrecompile(_ on: Bool)             // from the next iOS start
     func precompileInfo() -> (bytes: Int64, state: Int)   // state: 0 none, 1 ready, 2 recording now
