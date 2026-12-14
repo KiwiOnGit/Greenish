@@ -42,6 +42,7 @@ extern const char* getprogname(void);
 
 static struct {
     Class (*objc_getClass)(const char*);
+    const char* (*object_getClassName)(id);
     Class (*objc_allocateClassPair)(Class, const char*, size_t);
     void (*objc_registerClassPair)(Class);
     BOOL (*class_addMethod)(Class, SEL, IMP, const char*);
@@ -99,6 +100,13 @@ static inline BOOL msg0_bool(id o, const char* s) {
 static inline id msg2_id_sel(id o, const char* s, id target, SEL action) {
     return ((id (*)(id, SEL, id, SEL))G.msgSend)(o, G.sel_registerName(s), target, action);
 }
+static inline id nsstring(const char* s) {
+    id cls = (id)G.objc_getClass("NSString");
+    return ((id (*)(id, SEL, const char*))G.msgSend)(cls, G.sel_registerName("stringWithUTF8String:"), s);
+}
+static inline void msg1_v_int(id o, const char* s, NSInteger a) {
+    ((void (*)(id, SEL, NSInteger))G.msgSend)(o, G.sel_registerName(s), a);
+}
 static inline id color_rgba(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     id cls = (id)G.objc_getClass("UIColor");
     return ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))G.msgSend)(
@@ -150,6 +158,40 @@ static void sb_toggle_control_center(void) {
     g_allow_cc = 0;
 }
 
+static void round_icon_view(id v) {
+    if (!v) return;
+    CGRect b = msg0_rect(v, "bounds");
+    if (b.size.width >= 30.0) {
+        id layer = msg0(v, "layer");
+        if (layer) {
+            msg1_v_f(layer, "setCornerRadius:", b.size.width * 0.225);
+            msg1_v_bool(layer, "setMasksToBounds:", YES);
+        }
+    }
+}
+
+static void round_existing_icons(id view, Class iconImgCls) {
+    if (!view || !iconImgCls) return;
+    if (((BOOL (*)(id, SEL, Class))G.msgSend)(view, G.sel_registerName("isKindOfClass:"), iconImgCls)) {
+        round_icon_view(view);
+        return;
+    }
+    id subs = msg0(view, "subviews");
+    if (!subs) return;
+    NSUInteger n = (NSUInteger)msg0_int(subs, "count");
+    for (NSUInteger i = 0; i < n; i++) {
+        id sv = ((id (*)(id, SEL, NSUInteger))G.msgSend)(subs, G.sel_registerName("objectAtIndex:"), i);
+        round_existing_icons(sv, iconImgCls);
+    }
+}
+
+// ---- Hook SBIconImageView for crisp rounded iOS 8 icons at @3x ----
+static void (*orig_icon_layout)(id, SEL);
+static void hooked_icon_layout(id self, SEL cmd) {
+    if (orig_icon_layout) orig_icon_layout(self, cmd);
+    round_icon_view(self);
+}
+
 // ---- Hook SBControlCenterController to disable bottom-edge Control Center conflict ----
 static BOOL (*orig_shouldShowGrabber)(id, SEL);
 static BOOL hooked_shouldShowGrabber(id self, SEL cmd) {
@@ -166,6 +208,7 @@ static void hooked_cc_beginTransition(id self, SEL cmd, CGPoint loc, CGPoint vel
 // ---- Native UIWindow + Home Indicator pill + Pan Gesture handlers ----
 static id g_homeWindow = NULL;
 static id g_ccWindow = NULL;
+static id g_wallWindow = NULL;
 static id g_pillView = NULL;
 static id g_handler = NULL;
 static CGRect g_pillRestFrame;
@@ -259,13 +302,61 @@ static void setup_gesture_bar_on_main(void* ctx) {
     CGFloat H = bounds.size.height;
     if (W < 200.0 || H < 400.0) return;
 
-    // Hook SBControlCenterController now that SpringBoard is fully initialized
+    // Hook SBControlCenterController + SBDockIconListView now that SpringBoard is fully initialized
     Class ccCls = G.objc_getClass("SBControlCenterController");
     if (ccCls) {
         Method m1 = G.class_getInstanceMethod(ccCls, G.sel_registerName("_shouldShowGrabberOnFirstSwipe"));
         if (m1) orig_shouldShowGrabber = (BOOL (*)(id, SEL))G.method_setImplementation(m1, (IMP)hooked_shouldShowGrabber);
         Method m2 = G.class_getInstanceMethod(ccCls, G.sel_registerName("beginTransitionWithTouchLocation:velocity:"));
         if (m2) orig_cc_beginTransition = (void (*)(id, SEL, CGPoint, CGPoint))G.method_setImplementation(m2, (IMP)hooked_cc_beginTransition);
+    }
+    Class iconImgCls = G.objc_getClass("SBIconImageView");
+    if (iconImgCls) {
+        Method mi = G.class_getInstanceMethod(iconImgCls, G.sel_registerName("layoutSubviews"));
+        if (mi) orig_icon_layout = (void (*)(id, SEL))G.method_setImplementation(mi, (IMP)hooked_icon_layout);
+    }
+
+    // 0. Iconic iOS 8 Wallpaper (100.MountainStars@2x~iphone.png) directly inside SBWallpaperWindow
+    Class imgCls = G.objc_getClass("UIImage");
+    Class imgViewCls = G.objc_getClass("UIImageView");
+    Class appCls2 = G.objc_getClass("UIApplication");
+    if (imgCls && imgViewCls && appCls2) {
+        id app = msg0((id)appCls2, "sharedApplication");
+        id wins = app ? msg0(app, "windows") : NULL;
+        NSUInteger cnt = wins ? (NSUInteger)msg0_int(wins, "count") : 0;
+        // Round all already-created app icons on the Home Screen and Dock
+        for (NSUInteger i = 0; i < cnt; i++) {
+            id w = ((id (*)(id, SEL, NSUInteger))G.msgSend)(wins, G.sel_registerName("objectAtIndex:"), i);
+            round_existing_icons(w, iconImgCls);
+        }
+        id wpImg = msg1_id((id)imgCls, "imageWithContentsOfFile:",
+                           nsstring("/Library/Wallpaper/iPhone/100.MountainStars@2x~iphone.png"));
+        if (wpImg) {
+            id targetWin = NULL;
+            for (NSUInteger i = 0; i < cnt; i++) {
+                id w = ((id (*)(id, SEL, NSUInteger))G.msgSend)(wins, G.sel_registerName("objectAtIndex:"), i);
+                if (!w || !G.object_getClassName) continue;
+                const char* cn = G.object_getClassName(w);
+                if (cn && (strcmp(cn, "SBWallpaperWindow") == 0 || strcmp(cn, "_SBWallpaperWindow") == 0)) {
+                    targetWin = w;
+                    break;
+                }
+            }
+            if (!targetWin) {
+                g_wallWindow = msg1_rect(msg0((id)winCls, "alloc"), "initWithFrame:", bounds);
+                msg1_v_f(g_wallWindow, "setWindowLevel:", -1.5);
+                msg1_v_bool(g_wallWindow, "setUserInteractionEnabled:", NO);
+                msg1_v_bool(g_wallWindow, "setHidden:", NO);
+                targetWin = g_wallWindow;
+            }
+            id iv = msg1_rect(msg0((id)imgViewCls, "alloc"), "initWithFrame:", bounds);
+            msg1_v_id(iv, "setImage:", wpImg);
+            msg1_v_int(iv, "setContentMode:", 2 /* UIViewContentModeScaleAspectFill */);
+            msg1_v_int(iv, "setAutoresizingMask:", 18 /* FlexibleWidth | FlexibleHeight */);
+            msg1_v_bool(iv, "setClipsToBounds:", YES);
+            msg1_v_bool(iv, "setUserInteractionEnabled:", NO);
+            msg1_v_id(targetWin, "addSubview:", iv);
+        }
     }
 
     // Create target handler class for gesture recognizers
@@ -291,7 +382,7 @@ static void setup_gesture_bar_on_main(void* ctx) {
     if (pillW < 110.0) pillW = 110.0;
     if (pillW > 148.0) pillW = 148.0;
     CGFloat pillH = 5.0;
-    g_pillRestFrame = (CGRect){{(W - pillW) * 0.5, barZoneH - pillH - 8.0}, {pillW, pillH}};
+    g_pillRestFrame = (CGRect){{(W - pillW) * 0.5, barZoneH - pillH - 4.0}, {pillW, pillH}};
     g_pillView = msg1_rect(msg0((id)viewCls, "alloc"), "initWithFrame:", g_pillRestFrame);
     msg1_v_id(g_pillView, "setBackgroundColor:", color_rgba(1.0, 1.0, 1.0, 0.85));
     id layer = msg0(g_pillView, "layer");
@@ -336,6 +427,7 @@ static void* init_thread(void* arg) {
     if (!objc || !sys) return NULL;
 
     *(void**)&G.objc_getClass = dlsym(objc, "objc_getClass");
+    *(void**)&G.object_getClassName = dlsym(objc, "object_getClassName");
     *(void**)&G.objc_allocateClassPair = dlsym(objc, "objc_allocateClassPair");
     *(void**)&G.objc_registerClassPair = dlsym(objc, "objc_registerClassPair");
     *(void**)&G.class_addMethod = dlsym(objc, "class_addMethod");

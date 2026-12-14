@@ -532,7 +532,44 @@ std::string Vfs::resolve(const std::string& g, const std::string& cwd, bool foll
         if (lstat(o.c_str(), &st) == 0) return o;
         if (any && !lower_visible(n)) return overlay + kVoid + n;
     }
-    return root + n;
+    std::string r = root + n;
+    // Greenish: iPhone 5s IPSW only ships -568h@2x and @2x assets. When running at a modern tall resolution
+    // (e.g. iPhone 17: 402x874pt @3x -> -874h@3x or @3x), transparently fall back missing height/scale assets
+    // (default-874h@3x.png wallpaper, AppIconMask@3x~iphone.png, gradients, UIKit art) to -568h@2x / @2x.
+    if (profile::ios8plus() && (n.find("@3x") != std::string::npos || n.find("h@2x") != std::string::npos)) {
+        struct stat st;
+        if (lstat(r.c_str(), &st) != 0) {
+            auto try_alt = [&](const std::string& alt) -> bool {
+                std::string ar = root + alt;
+                if (lstat(ar.c_str(), &st) == 0) { r = ar; return true; }
+                return false;
+            };
+            // Match -<digits>h@3x or -<digits>h@2x -> -568h@2x or @2x
+            size_t at = n.find("@3x");
+            bool is3x = (at != std::string::npos);
+            if (!is3x) at = n.find("@2x");
+            if (at != std::string::npos) {
+                size_t dash = at;
+                if (at >= 3 && n[at - 1] == 'h') {
+                    size_t d = at - 1;
+                    while (d > 0 && n[d - 1] >= '0' && n[d - 1] <= '9') d--;
+                    if (d > 0 && n[d - 1] == '-') dash = d - 1;
+                }
+                if (dash < at) {
+                    // Has -<digits>h before @3x/@2x: try -568h@2x, then @2x
+                    std::string a1 = n.substr(0, dash) + "-568h@2x" + n.substr(at + 3);
+                    std::string a2 = n.substr(0, dash) + "@2x" + n.substr(at + 3);
+                    if (!try_alt(a1)) try_alt(a2);
+                } else if (is3x) {
+                    // Plain @3x: try @2x, then -568h@2x
+                    std::string a1 = n.substr(0, at) + "@2x" + n.substr(at + 3);
+                    std::string a2 = n.substr(0, at) + "-568h@2x" + n.substr(at + 3);
+                    if (!try_alt(a1)) try_alt(a2);
+                }
+            }
+        }
+    }
+    return r;
 }
 
 std::string Vfs::resolve_write(const std::string& g, const std::string& cwd, bool follow_last) const {
