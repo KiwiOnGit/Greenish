@@ -292,6 +292,24 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         for (auto& v : env2) set |= v.rfind("CA_ENABLE_MBX2D=", 0) == 0;
         if (!set) env2.push_back("CA_ENABLE_MBX2D=0");
     }
+    // Greenish: auto-inject /usr/lib/greenish/greenish_ui.dylib into iOS 8+ SpringBoard when present in VFS.
+    if (profile::ios8plus() && guest.find("SpringBoard.app/SpringBoard") != std::string::npos) {
+        std::string gp = "/usr/lib/greenish/greenish_ui.dylib";
+        std::string hp = k.vfs.resolve(gp);
+        struct stat st;
+        if (!hp.empty() && lstat(hp.c_str(), &st) == 0) {
+            static const std::string ins = "DYLD_INSERT_LIBRARIES=";
+            bool merged = false;
+            for (auto& old : env2) {
+                if (old.rfind(ins, 0) != 0) continue;
+                if ((":" + old.substr(ins.size()) + ":").find(":" + gp + ":") == std::string::npos)
+                    old += (old.size() > ins.size() ? ":" : "") + gp;
+                merged = true;
+                break;
+            }
+            if (!merged) env2.push_back(ins + gp);
+        }
+    }
     if (const char* ee = getenv("IOSUSER_EXEC_ENV")) {
         std::string spec = ee;
         size_t p = 0;

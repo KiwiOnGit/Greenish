@@ -629,11 +629,23 @@ static void seed_app_compat(const std::string& ov) {
     set_app_compat_env(true);
 }
 
+static void seed_greenish_ui(const std::string& ov) {
+    std::string dylib = guest_resource(@"greenish_ui");
+    if (dylib.empty()) return;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(ov + "/usr/lib/greenish", ec);
+    if (fs::copy_file(dylib, ov + "/usr/lib/greenish/greenish_ui.dylib", fs::copy_options::overwrite_existing, ec)) {
+        chmod((ov + "/usr/lib/greenish/greenish_ui.dylib").c_str(), 0755);
+    }
+}
+
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     // App installs (appinstalld + the App Store path) are tested on iOS 3, 4, 5 and 6; other versions boot without them.
     // The per-app fixes (appcompat.dylib) are iOS 6 only.
     set_app_compat_env(false);   // seed_app_compat turns it back on (iOS 6)
     std::string om = os_major();
+    if (om == "8") seed_greenish_ui(ov);
     if (om != "2" && om != "3" && om != "4" && om != "5" && !is_ios6() && om != "8") { LOG("iOS %s: app installs and app fixes are off", om.c_str()); return false; }
     if (is_ios6()) seed_app_compat(ov);
     // iPhone OS 1/2 (armv6): the armv6 builds (armv6fix.py).

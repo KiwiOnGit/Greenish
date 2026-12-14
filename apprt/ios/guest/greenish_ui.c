@@ -1,5 +1,14 @@
-// greenish_ui.dylib: arm64 iOS 8 guest tweak for Greenish (iPhone 17 full-screen + iOS 11 gesture bar).
-// Uses dlopen/dlsym so dyld only binds basic libSystem symbols (zero version/re-export mismatch on iOS 8.0).
+// greenish_ui.dylib: Real in-OS iOS 8 SpringBoard tweak for Greenish.
+//
+// Runs INSIDE SpringBoard (arm64) — never drawn by the host before iOS boots!
+// Waits until SpringBoard's UI is live, then creates a native UIWindow overlay with:
+//   - Translucent iOS 11 / iPhone X-style Home Indicator pill at the bottom center.
+//   - Bottom-edge pan gesture:
+//       * Swipe up             -> Home (SBUIController clickedMenuButton) or Unlock on Lock Screen
+//       * Swipe up & hold      -> App Switcher (SBUIController handleMenuDoubleTap)
+//       * Swipe left / right   -> App Switcher
+//   - Top-right swipe-down     -> Control Center (SBControlCenterController presentAnimated:YES)
+//   - Disables iOS 8's bottom-edge Control Center grabber so it never conflicts with Home.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -14,6 +23,8 @@ typedef struct objc_selector* SEL;
 typedef struct objc_method* Method;
 typedef void (*IMP)(void);
 typedef double CGFloat;
+typedef long NSInteger;
+typedef unsigned long NSUInteger;
 
 typedef struct { CGFloat x, y; } CGPoint;
 typedef struct { CGFloat width, height; } CGSize;
@@ -21,143 +32,346 @@ typedef struct { CGPoint origin; CGSize size; } CGRect;
 
 extern void* dlopen(const char* path, int mode);
 extern void* dlsym(void* handle, const char* symbol);
-extern int access(const char* path, int amode);
-extern int unlink(const char* path);
+extern int open(const char* path, int oflag, ...);
+extern long write(int fd, const void* buf, size_t count);
+extern int close(int fd);
 extern int usleep(uint32_t usec);
-extern int write(int fd, const void* buf, size_t count);
-extern size_t strlen(const char* s);
+extern int pthread_create(void** thread, const void* attr, void* (*start_routine)(void*), void* arg);
 extern int strcmp(const char* a, const char* b);
 extern const char* getprogname(void);
 
 static struct {
     Class (*objc_getClass)(const char*);
+    Class (*objc_allocateClassPair)(Class, const char*, size_t);
+    void (*objc_registerClassPair)(Class);
+    BOOL (*class_addMethod)(Class, SEL, IMP, const char*);
     SEL (*sel_registerName)(const char*);
     Method (*class_getInstanceMethod)(Class, SEL);
     IMP (*method_setImplementation)(Method, IMP);
     void* msgSend;
-    int (*pthread_create)(void**, const void*, void* (*)(void*), void*);
     void* main_q;
     void (*dispatch_async_f)(void*, void*, void (*)(void*));
+    void (*dispatch_after_f)(uint64_t, void*, void*, void (*)(void*));
+    uint64_t (*dispatch_time)(uint64_t, int64_t);
 } G;
 
-static void glog(const char* msg) {
-    write(2, msg, strlen(msg));
+static void glog(const char* s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    int fd = open("/var/mobile/greenish_ui.log", 0x0209 /* O_WRONLY|O_CREAT|O_APPEND */, 0666);
+    if (fd >= 0) { write(fd, s, n); close(fd); }
 }
 
-// ---- 1. Control Center remap (SpringBoard) ----
+// Typed objc_msgSend helpers (arm64 ABI)
+static inline id msg0(id o, const char* s) {
+    return ((id (*)(id, SEL))G.msgSend)(o, G.sel_registerName(s));
+}
+static inline id msg1_id(id o, const char* s, id a) {
+    return ((id (*)(id, SEL, id))G.msgSend)(o, G.sel_registerName(s), a);
+}
+static inline void msg1_v_id(id o, const char* s, id a) {
+    ((void (*)(id, SEL, id))G.msgSend)(o, G.sel_registerName(s), a);
+}
+static inline void msg1_v_bool(id o, const char* s, BOOL a) {
+    ((void (*)(id, SEL, BOOL))G.msgSend)(o, G.sel_registerName(s), a);
+}
+static inline void msg1_v_f(id o, const char* s, CGFloat a) {
+    ((void (*)(id, SEL, CGFloat))G.msgSend)(o, G.sel_registerName(s), a);
+}
+static inline void msg1_v_rect(id o, const char* s, CGRect r) {
+    ((void (*)(id, SEL, CGRect))G.msgSend)(o, G.sel_registerName(s), r);
+}
+static inline id msg1_rect(id o, const char* s, CGRect r) {
+    return ((id (*)(id, SEL, CGRect))G.msgSend)(o, G.sel_registerName(s), r);
+}
+static inline CGRect msg0_rect(id o, const char* s) {
+    return ((CGRect (*)(id, SEL))G.msgSend)(o, G.sel_registerName(s));
+}
+static inline CGPoint msg1_pt_id(id o, const char* s, id a) {
+    return ((CGPoint (*)(id, SEL, id))G.msgSend)(o, G.sel_registerName(s), a);
+}
+static inline NSInteger msg0_int(id o, const char* s) {
+    return ((NSInteger (*)(id, SEL))G.msgSend)(o, G.sel_registerName(s));
+}
+static inline BOOL msg0_bool(id o, const char* s) {
+    return ((BOOL (*)(id, SEL))G.msgSend)(o, G.sel_registerName(s));
+}
+static inline id msg2_id_sel(id o, const char* s, id target, SEL action) {
+    return ((id (*)(id, SEL, id, SEL))G.msgSend)(o, G.sel_registerName(s), target, action);
+}
+static inline id color_rgba(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+    id cls = (id)G.objc_getClass("UIColor");
+    return ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))G.msgSend)(
+        cls, G.sel_registerName("colorWithRed:green:blue:alpha:"), r, g, b, a);
+}
+
+// ---- SpringBoard actions ----
+static int g_allow_cc = 0;
+
+static void sb_go_home(void) {
+    // If on Lock Screen, unlock; otherwise press Home (SBUIController clickedMenuButton).
+    Class lsCls = G.objc_getClass("SBLockScreenManager");
+    if (lsCls) {
+        id ls = msg0((id)lsCls, "sharedInstanceIfExists");
+        if (ls && msg0_bool(ls, "isUILocked")) {
+            ((void (*)(id, SEL, int, id))G.msgSend)(ls, G.sel_registerName("unlockUIFromSource:withOptions:"), 0, NULL);
+            return;
+        }
+    }
+    Class uiCls = G.objc_getClass("SBUIController");
+    if (uiCls) {
+        id ui = msg0((id)uiCls, "sharedInstanceIfExists");
+        if (!ui) ui = msg0((id)uiCls, "sharedInstance");
+        if (ui) ((void (*)(id, SEL))G.msgSend)(ui, G.sel_registerName("clickedMenuButton"));
+    }
+}
+
+static void sb_app_switcher(void) {
+    Class uiCls = G.objc_getClass("SBUIController");
+    if (uiCls) {
+        id ui = msg0((id)uiCls, "sharedInstanceIfExists");
+        if (!ui) ui = msg0((id)uiCls, "sharedInstance");
+        if (ui) ((void (*)(id, SEL))G.msgSend)(ui, G.sel_registerName("handleMenuDoubleTap"));
+    }
+}
+
+static void sb_toggle_control_center(void) {
+    Class ccCls = G.objc_getClass("SBControlCenterController");
+    if (!ccCls) return;
+    id cc = msg0((id)ccCls, "sharedInstanceIfExists");
+    if (!cc) cc = msg0((id)ccCls, "sharedInstance");
+    if (!cc) return;
+    g_allow_cc = 1;
+    if (msg0_bool(cc, "isVisible")) {
+        msg1_v_bool(cc, "dismissAnimated:", YES);
+    } else {
+        msg1_v_bool(cc, "presentAnimated:", YES);
+    }
+    g_allow_cc = 0;
+}
+
+// ---- Hook SBControlCenterController to disable bottom-edge Control Center conflict ----
 static BOOL (*orig_shouldShowGrabber)(id, SEL);
 static BOOL hooked_shouldShowGrabber(id self, SEL cmd) {
     (void)self; (void)cmd;
     return NO;
 }
 
-static int g_allow_cc_present = 0;
 static void (*orig_cc_beginTransition)(id, SEL, CGPoint, CGPoint);
 static void hooked_cc_beginTransition(id self, SEL cmd, CGPoint loc, CGPoint vel) {
-    // Block bottom-edge swipe-up so it never conflicts with the Home Indicator gesture bar.
-    if (!g_allow_cc_present && loc.y > 400.0) {
-        return;
-    }
+    if (!g_allow_cc && loc.y > 400.0) return;
     if (orig_cc_beginTransition) orig_cc_beginTransition(self, cmd, loc, vel);
 }
 
-static void present_cc_on_main(void* ctx) {
-    (void)ctx;
-    if (!G.objc_getClass || !G.msgSend) return;
-    Class ccCls = G.objc_getClass("SBControlCenterController");
-    if (!ccCls) return;
-    id (*msg_shared)(Class, SEL) = (id (*)(Class, SEL))G.msgSend;
-    id cc = msg_shared(ccCls, G.sel_registerName("sharedInstanceIfExists"));
-    if (!cc) cc = msg_shared(ccCls, G.sel_registerName("sharedInstance"));
-    if (!cc) return;
-    BOOL (*msg_isVisible)(id, SEL) = (BOOL (*)(id, SEL))G.msgSend;
-    BOOL vis = msg_isVisible(cc, G.sel_registerName("isVisible"));
-    void (*msg_anim)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL))G.msgSend;
-    g_allow_cc_present = 1;
-    if (vis) {
-        msg_anim(cc, G.sel_registerName("dismissAnimated:"), YES);
-    } else {
-        msg_anim(cc, G.sel_registerName("presentAnimated:"), YES);
+// ---- Native UIWindow + Home Indicator pill + Pan Gesture handlers ----
+static id g_homeWindow = NULL;
+static id g_ccWindow = NULL;
+static id g_pillView = NULL;
+static id g_handler = NULL;
+static CGRect g_pillRestFrame;
+static int g_holdFired = 0;
+static uint64_t g_holdSeq = 0;
+
+static void hold_timer_fired(void* ctx) {
+    uint64_t seq = (uint64_t)(uintptr_t)ctx;
+    if (seq == g_holdSeq && !g_holdFired) {
+        g_holdFired = 1;
+        sb_app_switcher();
     }
-    g_allow_cc_present = 0;
 }
 
-static void* cc_watcher_thread(void* arg) {
-    (void)arg;
-    for (;;) {
-        if (access("/tmp/.greenish_cc", 0) == 0) {
-            unlink("/tmp/.greenish_cc");
-            if (G.dispatch_async_f && G.main_q) {
-                G.dispatch_async_f(G.main_q, NULL, present_cc_on_main);
+static void on_home_pan(id self, SEL cmd, id gr) {
+    (void)self; (void)cmd;
+    NSInteger state = msg0_int(gr, "state"); // 1=Began, 2=Changed, 3=Ended, 4=Cancelled
+    CGPoint tr = msg1_pt_id(gr, "translationInView:", g_homeWindow);
+    CGPoint vel = msg1_pt_id(gr, "velocityInView:", g_homeWindow);
+
+    if (state == 1) {
+        g_holdFired = 0;
+        g_holdSeq++;
+    } else if (state == 2) {
+        // Rubber-band pill movement
+        if (g_pillView) {
+            CGRect f = g_pillRestFrame;
+            CGFloat dx = tr.x * 0.25;
+            CGFloat dy = tr.y * 0.25;
+            if (dx > 24.0) dx = 24.0;
+            if (dx < -24.0) dx = -24.0;
+            if (dy < -18.0) dy = -18.0;
+            if (dy > 4.0) dy = 4.0;
+            f.origin.x += dx;
+            f.origin.y += dy;
+            msg1_v_rect(g_pillView, "setFrame:", f);
+        }
+        // Swipe up & hold -> App Switcher
+        if (!g_holdFired && tr.y < -36.0 && tr.x > -45.0 && tr.x < 45.0 && vel.y > -120.0 && vel.y < 120.0) {
+            uint64_t seq = ++g_holdSeq;
+            if (G.dispatch_after_f && G.dispatch_time && G.main_q) {
+                G.dispatch_after_f(G.dispatch_time(0, 220000000LL), G.main_q, (void*)(uintptr_t)seq, hold_timer_fired);
+            }
+        } else {
+            g_holdSeq++;
+        }
+    } else if (state == 3 || state == 4) {
+        g_holdSeq++;
+        if (g_pillView) msg1_v_rect(g_pillView, "setFrame:", g_pillRestFrame);
+        if (state == 3 && !g_holdFired) {
+            if (tr.y < -30.0 || vel.y < -300.0) {
+                sb_go_home();
+            } else if ((tr.x > 48.0 || tr.x < -48.0) && tr.y > -35.0 && tr.y < 35.0) {
+                sb_app_switcher();
             }
         }
-        usleep(50000);
+        g_holdFired = 0;
     }
-    return NULL;
 }
 
-// ---- 2. Status bar horizontal corner-safe insets ----
-static void (*orig_sb_fg_setFrame)(id, SEL, CGRect);
-static void hooked_sb_fg_setFrame(id self, SEL cmd, CGRect frame) {
-    if (frame.size.width >= 375.0 && frame.origin.x < 10.0) {
-        CGFloat pad = 14.0;
-        frame.origin.x += pad;
-        frame.size.width -= pad * 2.0;
+static int g_ccFired = 0;
+static void on_cc_pan(id self, SEL cmd, id gr) {
+    (void)self; (void)cmd;
+    NSInteger state = msg0_int(gr, "state");
+    CGPoint tr = msg1_pt_id(gr, "translationInView:", g_ccWindow);
+    if (state == 1) {
+        g_ccFired = 0;
+    } else if (state == 2 && !g_ccFired && tr.y > 28.0 && tr.x > -50.0 && tr.x < 50.0) {
+        g_ccFired = 1;
+        sb_toggle_control_center();
+    } else if (state == 3 || state == 4) {
+        g_ccFired = 0;
     }
-    if (orig_sb_fg_setFrame) orig_sb_fg_setFrame(self, cmd, frame);
 }
 
-// ---- 3. SpringBoard dock clearance above Home Indicator ----
-static void (*orig_dock_setFrame)(id, SEL, CGRect);
-static void hooked_dock_setFrame(id self, SEL cmd, CGRect frame) {
-    if (frame.origin.y > 650.0) {
-        frame.origin.y -= 10.0;
+static void setup_gesture_bar_on_main(void* ctx) {
+    (void)ctx;
+    if (g_homeWindow) return;
+
+    Class screenCls = G.objc_getClass("UIScreen");
+    Class winCls = G.objc_getClass("UIWindow");
+    Class viewCls = G.objc_getClass("UIView");
+    Class panCls = G.objc_getClass("UIPanGestureRecognizer");
+    Class nsObjCls = G.objc_getClass("NSObject");
+    if (!screenCls || !winCls || !viewCls || !panCls || !nsObjCls) return;
+
+    id mainScreen = msg0((id)screenCls, "mainScreen");
+    if (!mainScreen) return;
+    CGRect bounds = msg0_rect(mainScreen, "bounds");
+    CGFloat W = bounds.size.width;
+    CGFloat H = bounds.size.height;
+    if (W < 200.0 || H < 400.0) return;
+
+    // Hook SBControlCenterController now that SpringBoard is fully initialized
+    Class ccCls = G.objc_getClass("SBControlCenterController");
+    if (ccCls) {
+        Method m1 = G.class_getInstanceMethod(ccCls, G.sel_registerName("_shouldShowGrabberOnFirstSwipe"));
+        if (m1) orig_shouldShowGrabber = (BOOL (*)(id, SEL))G.method_setImplementation(m1, (IMP)hooked_shouldShowGrabber);
+        Method m2 = G.class_getInstanceMethod(ccCls, G.sel_registerName("beginTransitionWithTouchLocation:velocity:"));
+        if (m2) orig_cc_beginTransition = (void (*)(id, SEL, CGPoint, CGPoint))G.method_setImplementation(m2, (IMP)hooked_cc_beginTransition);
     }
-    if (orig_dock_setFrame) orig_dock_setFrame(self, cmd, frame);
+
+    // Create target handler class for gesture recognizers
+    Class hCls = G.objc_allocateClassPair(nsObjCls, "GreenishGestureHandler", 0);
+    if (hCls) {
+        G.class_addMethod(hCls, G.sel_registerName("handleHomePan:"), (IMP)on_home_pan, "v@:@");
+        G.class_addMethod(hCls, G.sel_registerName("handleCCPan:"), (IMP)on_cc_pan, "v@:@");
+        G.objc_registerClassPair(hCls);
+        g_handler = msg0(msg0((id)hCls, "alloc"), "init");
+    }
+    if (!g_handler) return;
+
+    // 1. Bottom Home Indicator window (only covers bottom 30pt strip, never blocks taps above it!)
+    CGFloat barZoneH = 30.0;
+    CGRect homeWinRect = {{0.0, H - barZoneH}, {W, barZoneH}};
+    g_homeWindow = msg1_rect(msg0((id)winCls, "alloc"), "initWithFrame:", homeWinRect);
+    msg1_v_f(g_homeWindow, "setWindowLevel:", 2050.0);
+    msg1_v_id(g_homeWindow, "setBackgroundColor:", color_rgba(0.0, 0.0, 0.0, 0.0));
+    msg1_v_bool(g_homeWindow, "setOpaque:", NO);
+    msg1_v_bool(g_homeWindow, "setHidden:", NO);
+
+    CGFloat pillW = W * 0.34;
+    if (pillW < 110.0) pillW = 110.0;
+    if (pillW > 148.0) pillW = 148.0;
+    CGFloat pillH = 5.0;
+    g_pillRestFrame = (CGRect){{(W - pillW) * 0.5, barZoneH - pillH - 8.0}, {pillW, pillH}};
+    g_pillView = msg1_rect(msg0((id)viewCls, "alloc"), "initWithFrame:", g_pillRestFrame);
+    msg1_v_id(g_pillView, "setBackgroundColor:", color_rgba(1.0, 1.0, 1.0, 0.85));
+    id layer = msg0(g_pillView, "layer");
+    if (layer) {
+        msg1_v_f(layer, "setCornerRadius:", pillH * 0.5);
+        id darkBorder = msg0(color_rgba(0.0, 0.0, 0.0, 0.22), "CGColor");
+        if (darkBorder) msg1_v_id(layer, "setBorderColor:", darkBorder);
+        msg1_v_f(layer, "setBorderWidth:", 0.5);
+        id shadowCol = msg0(color_rgba(0.0, 0.0, 0.0, 0.45), "CGColor");
+        if (shadowCol) msg1_v_id(layer, "setShadowColor:", shadowCol);
+        ((void (*)(id, SEL, float))G.msgSend)(layer, G.sel_registerName("setShadowOpacity:"), 0.45f);
+        msg1_v_f(layer, "setShadowRadius:", 2.0);
+    }
+    msg1_v_id(g_homeWindow, "addSubview:", g_pillView);
+
+    id homePan = msg2_id_sel(msg0((id)panCls, "alloc"), "initWithTarget:action:",
+                             g_handler, G.sel_registerName("handleHomePan:"));
+    msg1_v_id(g_homeWindow, "addGestureRecognizer:", homePan);
+
+    // 2. Top-right Control Center swipe-down zone (top 36pt, right 35% of screen)
+    CGFloat ccW = W * 0.35;
+    CGFloat ccH = 36.0;
+    CGRect ccWinRect = {{W - ccW, 0.0}, {ccW, ccH}};
+    g_ccWindow = msg1_rect(msg0((id)winCls, "alloc"), "initWithFrame:", ccWinRect);
+    msg1_v_f(g_ccWindow, "setWindowLevel:", 2050.0);
+    msg1_v_id(g_ccWindow, "setBackgroundColor:", color_rgba(0.0, 0.0, 0.0, 0.0));
+    msg1_v_bool(g_ccWindow, "setOpaque:", NO);
+    msg1_v_bool(g_ccWindow, "setHidden:", NO);
+
+    id ccPan = msg2_id_sel(msg0((id)panCls, "alloc"), "initWithTarget:action:",
+                           g_handler, G.sel_registerName("handleCCPan:"));
+    msg1_v_id(g_ccWindow, "addGestureRecognizer:", ccPan);
+
+    glog("[greenish_ui] native iOS 8 gesture bar installed inside SpringBoard!\n");
 }
 
-static void hook_instance(const char* clsName, const char* selName, IMP replacement, IMP* origOut) {
-    Class c = G.objc_getClass(clsName);
-    if (!c) return;
-    Method m = G.class_getInstanceMethod(c, G.sel_registerName(selName));
-    if (!m) return;
-    IMP old = G.method_setImplementation(m, replacement);
-    if (origOut) *origOut = old;
-}
-
-__attribute__((constructor))
-static void greenish_ui_init(void) {
+static void* init_thread(void* arg) {
+    (void)arg;
+    // Wait until SpringBoard's UIApplication & keyWindow are actually live (after Apple logo finishes!).
     void* objc = dlopen("/usr/lib/libobjc.A.dylib", 1);
     void* sys = dlopen("/usr/lib/libSystem.B.dylib", 1);
-    if (!objc || !sys) return;
+    if (!objc || !sys) return NULL;
 
     *(void**)&G.objc_getClass = dlsym(objc, "objc_getClass");
+    *(void**)&G.objc_allocateClassPair = dlsym(objc, "objc_allocateClassPair");
+    *(void**)&G.objc_registerClassPair = dlsym(objc, "objc_registerClassPair");
+    *(void**)&G.class_addMethod = dlsym(objc, "class_addMethod");
     *(void**)&G.sel_registerName = dlsym(objc, "sel_registerName");
     *(void**)&G.class_getInstanceMethod = dlsym(objc, "class_getInstanceMethod");
     *(void**)&G.method_setImplementation = dlsym(objc, "method_setImplementation");
     G.msgSend = dlsym(objc, "objc_msgSend");
-    *(void**)&G.pthread_create = dlsym(sys, "pthread_create");
     G.main_q = dlsym(sys, "_dispatch_main_q");
     *(void**)&G.dispatch_async_f = dlsym(sys, "dispatch_async_f");
+    *(void**)&G.dispatch_after_f = dlsym(sys, "dispatch_after_f");
+    *(void**)&G.dispatch_time = dlsym(sys, "dispatch_time");
 
-    if (!G.objc_getClass || !G.sel_registerName || !G.class_getInstanceMethod || !G.method_setImplementation) return;
-    if (!G.objc_getClass("NSObject")) return;
+    if (!G.objc_getClass || !G.msgSend || !G.dispatch_async_f || !G.main_q) return NULL;
 
-    const char* prog = getprogname();
-    int is_sb = prog && strcmp(prog, "SpringBoard") == 0;
-
-    hook_instance("UIStatusBarForegroundView", "setFrame:", (IMP)hooked_sb_fg_setFrame, (IMP*)&orig_sb_fg_setFrame);
-
-    if (is_sb) {
-        glog("[greenish_ui] hooked SpringBoard (gesture bar + Control Center remap + dock clearance)\n");
-        hook_instance("SBControlCenterController", "_shouldShowGrabberOnFirstSwipe",
-                      (IMP)hooked_shouldShowGrabber, (IMP*)&orig_shouldShowGrabber);
-        hook_instance("SBControlCenterController", "beginTransitionWithTouchLocation:velocity:",
-                      (IMP)hooked_cc_beginTransition, (IMP*)&orig_cc_beginTransition);
-        hook_instance("SBDockView", "setFrame:", (IMP)hooked_dock_setFrame, (IMP*)&orig_dock_setFrame);
-        if (G.pthread_create) {
-            void* tid = NULL;
-            G.pthread_create(&tid, NULL, cc_watcher_thread, NULL);
+    // Poll until UIApplication.sharedApplication and SBUIController exist (SpringBoard finished booting)
+    for (int i = 0; i < 120; i++) {
+        usleep(500000); // 0.5s
+        Class appCls = G.objc_getClass("UIApplication");
+        Class sbuiCls = G.objc_getClass("SBUIController");
+        if (appCls && sbuiCls) {
+            id app = msg0((id)appCls, "sharedApplication");
+            id sbui = msg0((id)sbuiCls, "sharedInstanceIfExists");
+            if (app && sbui) {
+                usleep(500000);
+                G.dispatch_async_f(G.main_q, NULL, setup_gesture_bar_on_main);
+                return NULL;
+            }
         }
     }
+    return NULL;
+}
+
+__attribute__((constructor))
+static void greenish_ui_init(void) {
+    const char* prog = getprogname();
+    if (!prog || strcmp(prog, "SpringBoard") != 0) return;
+    void* tid = NULL;
+    pthread_create(&tid, NULL, init_thread, NULL);
 }

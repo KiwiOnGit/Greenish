@@ -89,7 +89,7 @@ struct DeviceStatusSection: View {
                 Label(m.deviceName, systemImage: "iphone")
             }
             if m.phase == .ready || m.phase == .off {
-                Button { m.boot() } label: { Label("Power On iOS \(m.osVersion)", systemImage: "power") }
+                Button { m.start(); m.showPhone = true; m.showSettings = false } label: { Label("Power On iOS \(m.osVersion)", systemImage: "power") }
             } else if m.phase == .running || m.phase == .booting {
                 Button { m.showPhone = true; m.showSettings = false } label: { Label("Show iOS \(m.osVersion)", systemImage: "iphone") }
             }

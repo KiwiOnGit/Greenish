@@ -57,20 +57,22 @@ set(GUEST_OUT "${CMAKE_CURRENT_BINARY_DIR}/guest")
 find_program(LDID ldid)
 if(LDID)
     add_custom_command(OUTPUT "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest"
-                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest"
+                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/greenish_ui.guest"
         COMMAND "${GUEST_DIR}/build.sh" "${GUEST_OUT}"
+        COMMAND "${GUEST_DIR}/build-greenish.sh" "${GUEST_OUT}"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appinstalld.armv6" "${GUEST_OUT}/appinstalld-armv6.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/syslogd-wrap.armv6" "${GUEST_OUT}/syslogd-wrap-armv6.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appinstalld" "${GUEST_OUT}/appinstalld.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/syslogd-wrap" "${GUEST_OUT}/syslogd-wrap.guest"
         COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/appcompat.dylib" "${GUEST_OUT}/appcompat.guest"
-        DEPENDS "${GUEST_DIR}/build.sh" "${GUEST_DIR}/wrap.sh" "${GUEST_DIR}/appinstalld.c" "${GUEST_DIR}/syslogd-wrap.c" "${GUEST_DIR}/start.s"
-                "${GUEST_DIR}/start6.s" "${GUEST_DIR}/armv6fix.py"
+        COMMAND "${GUEST_DIR}/wrap.sh" "${GUEST_OUT}/greenish_ui.dylib" "${GUEST_OUT}/greenish_ui.guest"
+        DEPENDS "${GUEST_DIR}/build.sh" "${GUEST_DIR}/build-greenish.sh" "${GUEST_DIR}/wrap.sh" "${GUEST_DIR}/appinstalld.c" "${GUEST_DIR}/syslogd-wrap.c" "${GUEST_DIR}/start.s"
+                "${GUEST_DIR}/start6.s" "${GUEST_DIR}/armv6fix.py" "${GUEST_DIR}/greenish_ui.c"
                 "${GUEST_DIR}/appcompat.c" "${GUEST_DIR}/libSystem.tbd" "${GUEST_DIR}/libobjc.tbd"
                 "${GUEST_DIR}/appinstalld.entitlements"
-        COMMENT "guest IPA installer (armv7 + armv6) + app compat dylib (armv7)")
+        COMMENT "guest IPA installer + app compat + Greenish iOS 8 SpringBoard tweak")
     list(APPEND PKG_RESOURCES "${GUEST_OUT}/appinstalld.guest" "${GUEST_OUT}/syslogd-wrap.guest" "${GUEST_OUT}/appcompat.guest"
-                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest")
+                              "${GUEST_OUT}/appinstalld-armv6.guest" "${GUEST_OUT}/syslogd-wrap-armv6.guest" "${GUEST_OUT}/greenish_ui.guest")
 else()
     message(WARNING "ldid not found (brew install ldid): the app is built without IPA installs")
 endif()

@@ -185,9 +185,20 @@ struct PhoneView: View {
                 ZStack {
                     ScreenHost(view: m.backend.screenView())
                     if m.phase != .running { bootOverlay }
+                    #if os(iOS)
                     if m.phase == .running {
-                        GestureBarOverlay(safeTop: ins.top, safeBottom: ins.bottom)
+                        // Invisible top-center (Dynamic Island) double-tap to open Greenish Settings;
+                        // the gesture bar itself lives natively inside iOS 8 SpringBoard (greenish_ui.dylib).
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: min(sw * 0.36, 140), height: max(48, ins.top))
+                            .position(x: sw / 2, y: max(48, ins.top) / 2)
+                            .onTapGesture(count: 2) {
+                                Haptic.light()
+                                m.showSettings = true
+                            }
                     }
+                    #endif
                 }
                 .frame(width: sw, height: sh)
             }

@@ -16,7 +16,6 @@ namespace host { class DisplayImpl; }
 
 @interface IUScreenView : NSView
 @property(nonatomic, assign) host::DisplayImpl* owner;
-@property(nonatomic, strong) CALayer* gestureBar;
 @end
 
 @interface IUWindowDelegate : NSObject <NSWindowDelegate>
@@ -38,51 +37,9 @@ public:
     IUScreenView* view = nil;
     IUWindowDelegate* delegate = nil;
     bool mouseDown = false;
-    bool gestureActive = false;
-    bool gestureHoldFired = false;
-    int gestureStartX = 0, gestureStartY = 0;
-    uint64_t gestureSeq = 0;
     int fingers = 1;          // 2 while an Option-drag is down
     bool pan = false;         // Option+Shift: second finger keeps its offset (pan) instead of mirroring
     int panDx = 0, panDy = 0;
-
-    void triggerHome() {
-        if (!cb.button) return;
-        cb.button(Button::HomePress, true);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(65 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (cb.button) cb.button(Button::HomePress, false);
-        });
-    }
-    void triggerAppSwitcher() {
-        if (!cb.button) return;
-        cb.button(Button::HomePress, true);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(55 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (cb.button) cb.button(Button::HomePress, false);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(85 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                if (cb.button) cb.button(Button::HomePress, true);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(55 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    if (cb.button) cb.button(Button::HomePress, false);
-                });
-            });
-        });
-    }
-    void layoutGestureBar(double dx = 0, double dy = 0, double scaleX = 1.0) {
-        if (!view || !view.gestureBar) return;
-        NSRect b = view.bounds;
-        double s = std::min(b.size.width / w, b.size.height / h);
-        double sw = w * s, sh = h * s;
-        double ox = (b.size.width - sw) / 2, oy = (b.size.height - sh) / 2;
-        double pillW = std::clamp(sw * 0.34, 80.0, 160.0) * scaleX;
-        double pillH = std::max(4.0, std::round(sh * 0.006));
-        double marginB = std::max(6.0, std::round(sh * 0.01));
-        double px = ox + (sw - pillW) / 2.0 + std::clamp(dx * 0.25, -24.0, 24.0);
-        double py = oy + marginB + std::clamp(-dy * 0.25, -4.0, 22.0);
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        view.gestureBar.frame = CGRectMake(px, py, pillW, pillH);
-        view.gestureBar.cornerRadius = pillH / 2.0;
-        [CATransaction commit];
-    }
 
     DisplayImpl(int ww, int hh, DisplayCallbacks c, bool hl) : w(ww), h(hh), cb(std::move(c)), headless(hl),
         frame((size_t)ww * hh, 0xff000000u) {}
@@ -172,18 +129,6 @@ public:
         view.layer.contentsGravity = kCAGravityResizeAspect;
         view.layer.magnificationFilter = kCAFilterLinear;
         view.layer.minificationFilter = kCAFilterTrilinear;
-        CALayer* barLayer = [CALayer layer];
-        barLayer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.86].CGColor;
-        barLayer.borderColor = [NSColor colorWithWhite:0.0 alpha:0.22].CGColor;
-        barLayer.borderWidth = 0.5;
-        barLayer.shadowColor = NSColor.blackColor.CGColor;
-        barLayer.shadowOpacity = 0.45f;
-        barLayer.shadowRadius = 2.5;
-        barLayer.shadowOffset = CGSizeMake(0, -0.5);
-        barLayer.zPosition = 100;
-        [view.layer addSublayer:barLayer];
-        view.gestureBar = barLayer;
-        layoutGestureBar();
         window.contentView = view;
         [window makeFirstResponder:view];
         [window center];
@@ -209,53 +154,7 @@ public:
         if (ph == TouchPhase::Began) {
             if (!inside) return;
             mouseDown = true;
-            // Bottom 4.5% of screen: iOS 11 / iPhone X home indicator gesture bar zone.
-            if (y >= (int)(h * 0.955)) {
-                gestureActive = true;
-                gestureHoldFired = false;
-                gestureStartX = x;
-                gestureStartY = y;
-                gestureSeq++;
-                layoutGestureBar(0, 0, 1.05);
-                return;
-            }
-            gestureActive = false;
         } else if (!mouseDown) {
-            return;
-        }
-        if (gestureActive) {
-            int dxPx = x - gestureStartX;
-            int dyPx = y - gestureStartY;  // negative = dragged upward
-            NSRect b = view.bounds;
-            double s = std::min(b.size.width / w, b.size.height / h);
-            double dxPt = dxPx * s, dyPt = dyPx * s;
-            if (ph == TouchPhase::Moved) {
-                layoutGestureBar(dxPt, dyPt, gestureHoldFired ? 1.12 : 1.05);
-                if (!gestureHoldFired && dyPx < -(int)(h * 0.05) && std::abs(dxPx) < (int)(w * 0.14)) {
-                    uint64_t seq = ++gestureSeq;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(240 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        if (gestureActive && !gestureHoldFired && gestureSeq == seq) {
-                            gestureHoldFired = true;
-                            layoutGestureBar(dxPt, dyPt, 1.12);
-                            triggerAppSwitcher();
-                        }
-                    });
-                } else {
-                    gestureSeq++;
-                }
-            } else if (ph == TouchPhase::Ended) {
-                mouseDown = false;
-                gestureActive = false;
-                gestureSeq++;
-                layoutGestureBar(0, 0, 1.0);
-                if (!gestureHoldFired) {
-                    if (dyPx < -(int)(h * 0.04)) {
-                        triggerHome();
-                    } else if (std::abs(dxPx) > (int)(w * 0.14) && std::abs(dyPx) < (int)(h * 0.05)) {
-                        triggerAppSwitcher();
-                    }
-                }
-            }
             return;
         }
         if (ph == TouchPhase::Began) {
@@ -333,7 +232,6 @@ std::unique_ptr<Display> Display::create(int width, int height, const std::strin
 @implementation IUScreenView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)e { return YES; }
-- (void)layout { [super layout]; if (self.owner) self.owner->layoutGestureBar(); }
 - (void)mouseDown:(NSEvent*)e { self.owner->mouse(e, host::TouchPhase::Began); }
 - (void)mouseDragged:(NSEvent*)e { self.owner->mouse(e, host::TouchPhase::Moved); }
 - (void)mouseUp:(NSEvent*)e { self.owner->mouse(e, host::TouchPhase::Ended); }

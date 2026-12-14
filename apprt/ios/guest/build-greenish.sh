@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds greenish_ui.dylib (arm64 iOS 8 guest tweak) using stub TBDs (works with Xcode OR CommandLineTools alone).
+# Builds greenish_ui.dylib (arm64 iOS 8 SpringBoard tweak) using stub TBDs.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: build-greenish.sh <out dir>}
@@ -16,12 +16,17 @@ current-version: 1.0
 compatibility-version: 1.0
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ dyld_stub_binder, _dlopen, _dlsym, _access, _unlink, _usleep, _write, _strlen, _strcmp, _getprogname ]
+    symbols: [ dyld_stub_binder, _dlopen, _dlsym, _open, _write, _close, _usleep, _pthread_create, _strcmp, _getprogname ]
 ...
 EOF
 
-clang -target arm64-apple-ios7.0 -Os -fno-stack-protector -fPIC -c "$here/greenish_ui.c" -o "$gen/greenish_ui.o"
-ld -arch arm64 -dylib -platform_version ios 7.0.0 7.0.0 -no_fixup_chains -no_data_const \
+CLANG=/Library/Developer/CommandLineTools/usr/bin/clang
+LD=/Library/Developer/CommandLineTools/usr/bin/ld
+[ -x "$CLANG" ] || CLANG=clang
+[ -x "$LD" ] || LD=ld
+
+"$CLANG" -target arm64-apple-ios7.0 -Os -fno-stack-protector -fPIC -c "$here/greenish_ui.c" -o "$gen/greenish_ui.o"
+"$LD" -arch arm64 -dylib -platform_version ios 7.0.0 7.0.0 -no_fixup_chains -no_data_const \
     -install_name /usr/lib/greenish/greenish_ui.dylib \
     "$gen/greenish_ui.o" "$gen/libSystem.tbd" \
     -o "$out/greenish_ui.dylib"

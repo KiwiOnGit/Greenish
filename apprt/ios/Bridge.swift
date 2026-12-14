@@ -161,7 +161,7 @@ func purplish_make_root_vc() -> UnsafeMutableRawPointer {
     if w >= 320 && h >= 480 {
         greenish_set_screen(w, h, sc, ppi)
     }
-    MainActor.assumeIsolated {
+    return MainActor.assumeIsolated {
         let m = EmuModel(backend: DeviceBackend())
         let vc = PortraitHostingController(rootView: AnyView(RootView().environmentObject(m)))
         vc.view.backgroundColor = .black

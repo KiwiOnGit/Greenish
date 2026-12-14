@@ -360,6 +360,13 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     set_app_compat_env(false);
     if (const ipsw::Firmware* f6 = ipsw::known_firmware(profile_name()); f6 && f6->version[0] == '6' && f6->version[1] == '.')
         seed_app_compat(ov);
+    if (NSString* gui = [NSBundle.mainBundle pathForResource:@"greenish_ui" ofType:@"guest"]) {
+        std::error_code gec;
+        std::filesystem::create_directories(ov + "/usr/lib/greenish", gec);
+        if (std::filesystem::copy_file(gui.UTF8String, ov + "/usr/lib/greenish/greenish_ui.dylib",
+                                       std::filesystem::copy_options::overwrite_existing, gec))
+            chmod((ov + "/usr/lib/greenish/greenish_ui.dylib").c_str(), 0755);
+    }
     NSBundle* b = NSBundle.mainBundle;
     // iPhone OS 1/2 (armv6): the armv6 builds (apprt/ios/guest/armv6fix.py).
     const ipsw::Firmware* fw = ipsw::known_firmware(profile_name());
