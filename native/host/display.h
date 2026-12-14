@@ -38,7 +38,7 @@ struct DisplayCallbacks {
     // Multitouch: every finger that changed in one host event. When set it is used instead of touch.
     std::function<void(const std::vector<TouchPoint>&)> touches;
     std::function<void(Button, bool down)> button;
-    std::function<void(const MotionSample&)> motion;   // iPhone app only (CoreMotion); never called on the Mac
+    std::function<void(const MotionSample&)> motion;   // iPhone app: CoreMotion; Mac app: gravity for the rotate buttons (purplish_motion)
     double vsyncHz = 60;   // guest panel rate; the iPhone app's display link follows it (experimental 120 Hz)
     // Host apps (iPhone: UIDevice; Mac: IOPowerSources): percent 0..100, charging, on external power. Off the main thread.
     std::function<void(int percent, bool charging, bool external)> battery;

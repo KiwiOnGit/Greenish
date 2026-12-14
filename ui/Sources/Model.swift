@@ -199,6 +199,10 @@ final class EmuModel: ObservableObject {
     @Published var status = ""
     /// Phone screen vs startup page. Showing the phone lands in the Start In view (the 3D model glides down from the
     /// picker); the others are picked afterwards from the corner menu.
+    /// Mac only: the phone turned a quarter left (1, its top to the left), right (-1) or upright (0). The guest is told
+    /// by the accelerometer (StageWindowController); on iPhone the host itself turns.
+    @Published var rotation = 0
+    static let rotateTime: TimeInterval = 0.45
     @Published var showPhone = false {
         didSet { if showPhone && !oldValue && Phone3DController.available { displayMode = startView } }
     }
@@ -449,6 +453,10 @@ final class EmuModel: ObservableObject {
         saveProfile()
         applyPrecompile()
     }
+    /// The version `d` boots: the picked one for the current device, else its saved choice (Mac device list).
+    func firmware(of d: DeviceDef) -> FirmwareDef {
+        d.id == device.id ? firmware : d.firmwares[min(max(EmuModel.savedFirmware(d.id), 0), d.firmwares.count - 1)]
+    }
     private static func savedFirmware(_ id: String) -> Int { UserDefaults.standard.integer(forKey: "firmware." + id) }
     /// Picked colourway per device (index into DeviceDef.colors), saved in UserDefaults "color.<id>". Only looks:
     /// switching swaps the 3D model live, nothing else changes.
@@ -599,8 +607,18 @@ final class EmuModel: ObservableObject {
             autoShown = false
             showSettings = false
             path = []
-            withAnimation(.easeInOut(duration: 0.4)) { showPhone = false }
+            if rotation != 0 {
+                // Mac: turned to landscape. Back to portrait first, then to the picker (it shows portrait phones).
+                rotation = 0
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.rotateTime + 0.05) { [weak self] in
+                    guard let self, self.phase == .off else { return }
+                    withAnimation(.easeInOut(duration: 0.4)) { self.showPhone = false }
+                }
+            } else {
+                withAnimation(.easeInOut(duration: 0.4)) { showPhone = false }
+            }
         }
+        if ph != phase && (ph == .booting || ph == .failed) { rotation = 0 }   // every boot starts portrait
         if ph != phase { phase = ph }
         if ph == .installing || ph == .priming { restoring = true; restoreHeld = false }
         else if restoring && !restoreHeld && ph != .needRootfs && ph != .failed {

@@ -321,6 +321,15 @@ static void touch_press(bool down, bool over) {
 extern "C" void purplish_button(int b, bool down) {
     if (host::g_display && host::g_display->cb.button) host::g_display->cb.button((host::Button)b, down);
 }
+// Mac rotation (the 3D phone turned to landscape): gravity in the device frame, g. Sent over and over while iOS runs
+// (backboardd turns the screen only after a run of samples at its ReportInterval).
+extern "C" void purplish_motion(float ax, float ay, float az) {
+    if (!host::g_display || !host::g_display->cb.motion) return;
+    host::MotionSample m;
+    m.hasAccel = true;
+    m.ax = ax; m.ay = ay; m.az = az;
+    host::g_display->cb.motion(m);
+}
 extern "C" uint64_t purplish_frames_presented(void) { return host::g_display ? host::g_display->framesPresented() : 0; }
 // Show FPS: guest GL frames presented (gles/src/host.cpp; 0 without the GL host).
 extern "C" uint64_t gles_present_frames;

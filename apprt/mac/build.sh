@@ -38,7 +38,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "arm64-apple-macos$MIN" \
   -import-objc-header "$HERE/Bridge.h" \
-  "$ROOT"/ui/Sources/*.swift "$HERE/MacApp.swift" \
+  "$ROOT"/ui/Sources/*.swift "$HERE/MacApp.swift" "$HERE/MacUI.swift" \
   "$OBJ/host.o" "$OBJ/ipa_server.o" "$OBJ/store_server.o" "$CORE/libios-user.a" "${GLES_LIB[@]}" "$IPSWB/libpurplish_ipsw.a" \
   "$CORE/dynarmic/src/dynarmic/libdynarmic.a" "$CORE/dynarmic/externals/fmt/libfmt.a" \
   "$CORE/dynarmic/externals/mcl/src/libmcl.a" \

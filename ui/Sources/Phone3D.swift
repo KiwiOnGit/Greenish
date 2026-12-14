@@ -33,6 +33,7 @@ enum StageMode: Equatable { case picker, restore, real, free }
 
 struct Stage3DView: View {
     @EnvironmentObject var m: EmuModel
+    @Environment(\.clearStage) private var clearStage
     /// false while Adaptive shows the 2D phone: the stage stays alive (model loaded, shaders compiled) but hidden and
     /// paused, so leaving Adaptive fades in a ready phone instead of a blank view that is still loading.
     var active = true
@@ -42,6 +43,8 @@ struct Stage3DView: View {
 
     private var restoring: Bool { m.phase == .installing || m.phase == .priming || m.restoreFull }
     private var mode: StageMode { !m.showPhone ? (restoring ? .restore : .picker) : m.displayMode == .free ? .free : .real }
+    /// Mac: the running phone's quarter turns (the picker and restore stay upright).
+    private var roll: Int { PhoneView.tight && mode == .real ? m.rotation : 0 }
 
     /// Before anything 3D: wait for JIT (StikDebug on iPhone). The scene, and so the drop-in, only exist after it.
     private var waitingJIT: Bool { m.phase == .starting || m.phase == .jit || m.phase == .preparing }
@@ -51,7 +54,7 @@ struct Stage3DView: View {
             if waitingJIT { JITWaitView().transition(.opacity) } else { stage.transition(.opacity) }
         }
         .animation(.easeInOut(duration: 0.35), value: waitingJIT)
-        .background(Color.black.ignoresSafeArea())
+        .background((clearStage ? Color.clear : Color.black).ignoresSafeArea())
     }
 
     private var stage: some View {
@@ -60,7 +63,8 @@ struct Stage3DView: View {
             let ins = g.safeAreaInsets
             let W = g.size.width + ins.leading + ins.trailing
             let H = g.size.height + ins.top + ins.bottom
-            let target = Stage3DView.target(mode, safeWidth: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit)
+            let target = Stage3DView.target(mode, safeWidth: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit,
+                                            landscape: roll != 0)
             ZStack(alignment: .topLeading) {
                 Phone3DScene(phase: m.phase, backend: m.backend, mode: mode, target: target,
                              size: CGSize(width: W, height: H), model: m.model(for: m.device), device: m.device.id, dropToken: dropToken,
@@ -70,18 +74,21 @@ struct Stage3DView: View {
                              swipe: mode == .picker && m.canSwitchDevice ? { m.switchDevice(by: $0) } : nil,
                              neighbors: neighbors(safeWidth: g.size.width, W: W, H: H, ins: ins),
                              preload: mode == .picker ? preloadModels : [],
-                             active: active, silent: m.silent)
+                             active: active, silent: m.silent, clear: clearStage, roll: roll)
                     .frame(width: W, height: H)
                 if mode == .picker {
                     VStack {
                         Spacer()
                         DevicePickerPanel()
-                            .frame(maxWidth: 420)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, Stage3DView.bottomGap(ins))
+                            .frame(maxWidth: PhoneView.tight ? Stage3DView.macPanelWidth : 420)
+                            .windowResizeHandles()   // Mac window: its edges resize the window
+                            .padding(.horizontal, PhoneView.tight ? 0 : 16)
+                            .padding(.bottom, PhoneView.tight ? Stage3DView.macPanelGap : Stage3DView.bottomGap(ins))
                             .offset(y: panelIn ? 0 : Stage3DView.panelHeight + Stage3DView.bottomGap(ins) + 60)
                     }
                     .frame(width: W, height: H)
+                    // Mac: centred under the phone (the stage also runs under the device list).
+                    .offset(x: PlatformInfo.isMac ? target.midX - W / 2 : 0)
                     .transition(.opacity)
                 } else if mode != .restore {
                     if mode == .free {
@@ -89,18 +96,19 @@ struct Stage3DView: View {
                                                 : "Drag to turn · Pinch to zoom · Double-tap to reset")
                             .font(.caption).foregroundStyle(.white.opacity(0.4))
                             .frame(width: W, height: H - max(ins.bottom, 10), alignment: .bottom)
+                            .offset(x: PlatformInfo.isMac ? target.midX - W / 2 : 0)
                             .allowsHitTesting(false)
                     }
                     let column = PhoneView.sideColumn(ins)
                     (column ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
-                        CornerMenu(open: $menuOpen)
+                        if !PlatformInfo.windowChrome { CornerMenu(open: $menuOpen) }
                         // Short host (iPhone SE): Real Size runs the top edge, and its Sleep/Wake button, off the screen.
-                        if mode == .real && PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit).trim > 0 {
+                        if mode == .real && !PlatformInfo.windowChrome && PhoneView.realLayout(width: g.size.width, W: W, H: H, ins: ins, fit: m.displayMode == .fit).trim > 0 {
                             HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
                         }
                     }
                         .padding(.trailing, column ? 0 : 22)
-                        .padding(.top, column ? PhoneView.columnTop : PlatformInfo.isMac ? 8 : ins.top > 40 ? 16 : ins.top + 8)
+                        .padding(.top, column ? PhoneView.columnTop : PlatformInfo.isMac ? ins.top + 8 : ins.top > 40 ? 16 : ins.top + 8)
                         .frame(width: column ? ins.trailing : W, height: H, alignment: column ? .top : .topTrailing)
                         .position(x: column ? W - ins.trailing / 2 : W / 2, y: H / 2)
                 }
@@ -142,17 +150,46 @@ struct Stage3DView: View {
     }
 
     static let panelHeight: CGFloat = 165
+    /// Mac window (PhoneView.tight): room under the phone for the picker panel, a gap above it included.
+    static let macPanelArea: CGFloat = 150   // the panel is ~135 tall here, 12 under it; a taller one grows up into the gap
+    static let macPanelGap: CGFloat = 12
+    static let macPanelWidth: CGFloat = 360
+    /// Mac picker: space above the phone (no bar there; the strip moves the window).
+    static let macPickTop: CGFloat = PhoneView.tightVert / 2   // under the (empty) bar slot, where the running phone sits   // the same for every device
     /// Panel sits low: it may reach a little into the home indicator area.
     /// Clear of the home indicator: a swipe up from the bottom edge must not start on the panel's button.
     static func bottomGap(_ ins: EdgeInsets) -> CGFloat { PlatformInfo.isMac ? 12 : max(ins.bottom + 6, 10) }
 
     /// The model's body rect in full-screen points for each mode.
     static func target(_ mode: StageMode, safeWidth: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets,
-                       fit: Bool = false, spec: PhoneSpec = .current) -> CGRect {
+                       fit: Bool = false, spec: PhoneSpec = .current, landscape: Bool = false) -> CGRect {
         let aspect = spec.bodyH / spec.bodyW
+        if PhoneView.tight {
+            // Mac window: the window is sized to the phone, so the phone sits at the top at the window's width in
+            // every mode (it does not move when the window grows or shrinks below it for the picker panel). The picker
+            // and the restore phone sway and turn a little: a touch smaller, so they stay inside.
+            // The picker's window is wider than the phone (room for the carousel) and the phone sits in the middle of
+            // the space above the panel.
+            if mode == .picker {
+                let area = H - macPanelArea, top = macPickTop, bottom: CGFloat = 10
+                let k = PhoneView.tightScale?(spec)
+                    ?? min((safeWidth - 2 * top) / (spec.bodyW + 2), (area - top - bottom) / (spec.bodyH + 0.7))
+                let bw = spec.bodyW * k, bh = spec.bodyH * k
+                return CGRect(x: ins.leading + (safeWidth - bw) / 2, y: PhoneView.tightTop + top + 0.7 * k, width: bw, height: bh)
+            }
+            let k = PhoneView.tightScale?(spec) ?? min((safeWidth - PhoneView.tightSide) / (spec.bodyW + 2),
+                                                       (H - PhoneView.tightVert) / (spec.bodyH + 0.7))
+            var r = CGRect(x: ins.leading + (safeWidth - spec.bodyW * k) / 2, y: PhoneView.tightTop + PhoneView.tightVert / 2 + 0.7 * k,
+                           width: spec.bodyW * k, height: spec.bodyH * k)
+            if mode == .restore { r = r.insetBy(dx: r.width * 0.04, dy: r.height * 0.04) }
+            // Landscape (Mac rotate): the phone turns about its centre, so the rect stays upright (its height sets the
+            // scale) and only its centre moves: up to the middle of the turned phone's height, (bodyW + 2) mm.
+            if landscape { r.origin.y = PhoneView.tightTop + PhoneView.tightVert / 2 + (spec.bodyW + 2) * k / 2 - r.height / 2 }
+            return r
+        }
         switch mode {
         case .picker:
-            let top = PlatformInfo.isMac ? 44 : ins.top + 12
+            let top = PlatformInfo.isMac ? ins.top + 16 : ins.top + 12
             let bottom = H - bottomGap(ins) - panelHeight
             let bh = max(120, min((bottom - top) * 0.92, (safeWidth - 72) * aspect))
             return CGRect(x: ins.leading + (safeWidth - bh / aspect) / 2, y: (top + bottom - bh) / 2, width: bh / aspect, height: bh)
@@ -164,7 +201,7 @@ struct Stage3DView: View {
             let bw = PhoneSpec.current.bodyW * L.k, bh = PhoneSpec.current.bodyH * L.k
             return CGRect(x: L.bx, y: bodyTop, width: bw, height: bh)
         case .free, .restore:
-            let top = PlatformInfo.isMac ? 50 : ins.top + 50, bottom = H - max(ins.bottom, 10) - 30
+            let top = PlatformInfo.isMac ? ins.top + 30 : ins.top + 50, bottom = H - max(ins.bottom, 10) - 30
             let bh = max(120, min((bottom - top) * 0.88, (safeWidth - 80) * aspect))
             return CGRect(x: ins.leading + (safeWidth - bh / aspect) / 2, y: (top + bottom - bh) / 2, width: bh / aspect, height: bh)
         }
@@ -217,7 +254,8 @@ struct DevicePickerPanel: View {
             }
             .overlay { ColorDots() }   // colourways, centred over the name (only devices with more than one)
             .padding(.horizontal, -8).padding(.top, -4)
-            Text(m.panelDevice.name).font(.title2.bold()).padding(.top, 2)
+            // Mac: midway between the top row and the button (the button's frame has room above its glass).
+            Text(m.panelDevice.name).font(.title2.bold()).padding(.top, PlatformInfo.isMac ? 11 : 2)
                 .contentTransition(.opacity).animation(.easeOut(duration: 0.15), value: m.panelDevice.id)
             if let e = m.startupError {
                 VStack(spacing: 3) {
@@ -230,13 +268,15 @@ struct DevicePickerPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
             }
-            action.id(pressReset).frame(minHeight: 50).padding(.top, 12)
+            action.id(pressReset).frame(minHeight: 50).padding(.top, PlatformInfo.isMac ? 2 : 12)
                 .onReceive(NotificationCenter.default.publisher(for: PlatformInfo.willResignActive)) { _ in pressReset += 1 }
                 .onReceive(NotificationCenter.default.publisher(for: PlatformInfo.didBecomeActive)) { _ in pressReset += 1 }
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.top, 14)
+        .padding(.bottom, PlatformInfo.isMac ? 6 : 14)   // Mac: the button's 50 pt frame already leaves room under it
         .frame(maxWidth: .infinity)
+        .windowDrag()
         .glassPanel()
         .environment(\.colorScheme, .dark)
     }
@@ -252,7 +292,8 @@ struct DevicePickerPanel: View {
         case .ready, .off:
             Button { m.start() } label: { wide("Power On") }.primaryAction()
         case .booting, .running:
-            Button { m.openPhone() } label: { wide("Show \(m.device.name)") }.secondaryAction()
+            // The phone shows itself once iOS starts: this only shows for a moment as the panel fades out.
+            Button {} label: { wide("Power On") }.primaryAction().disabled(true)
         case .jit where m.jitNeedsChoice:
             Button { m.useStikDebug() } label: { wide("Use StikDebug") }.primaryAction()
         case .failed:
@@ -271,6 +312,27 @@ private struct VersionChip: View {
     @EnvironmentObject var m: EmuModel
     @State private var show = false
     var body: some View {
+#if os(macOS)
+        // Mac: a pop-up menu of the device's versions (oldest first) instead of the sheet.
+        let fws = m.device.firmwares
+        let order = fws.indices.sorted { fws[$0].os.compare(fws[$1].os, options: .numeric) == .orderedAscending }
+        Menu {
+            ForEach(order, id: \.self) { i in
+                Toggle(fws[i].title, isOn: Binding(get: { i == m.firmwareIndex }, set: { if $0 { m.selectFirmware(i) } }))
+                    .disabled(!m.canSwitchDevice && i != m.firmwareIndex)
+            }
+        } label: {
+            Text("iOS \(m.panelFirmware.os)").font(.subheadline.weight(.semibold)).lineLimit(1)   // "(beta)" only in the menu
+        }
+        .menuStyle(.button)
+        .buttonStyle(.bordered).buttonBorderShape(.capsule)
+        .modifier(GlassCapsule())
+        .fixedSize()
+        .tint(.white)
+        .environment(\.colorScheme, .dark)
+        .help(m.canSwitchDevice || fws.count < 2 ? "iOS version" : "Turn off iOS to switch version")
+        .accessibilityLabel("iOS version, \(m.firmware.title)")
+#else
         Button { show = true } label: {
             HStack(spacing: 4) {
                 Text(m.panelFirmware.os).lineLimit(1)   // just the number; the sheet shows the full title
@@ -286,6 +348,7 @@ private struct VersionChip: View {
         .environment(\.colorScheme, .dark)
         .accessibilityLabel("iOS version, \(m.firmware.title)")
         .sheet(isPresented: $show) { FirmwareSheet(show: $show).environmentObject(m).sheetFrame() }
+#endif
     }
 }
 
@@ -427,6 +490,9 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     let backend: EmulatorBackend
     let cameraNode = SCNNode()
     private let place = SCNNode()     // where the mode puts the model (layout)
+    private let orient = SCNNode()    // Mac: quarter turns to landscape, about the body's centre (layout)
+    private let tiltN = SCNNode()     // Mac: keyboard tilt (A/D), a lean about the screen's vertical through the body's centre
+    private let orientIn = SCNNode()  // puts the model's origin back under orient (its pivot is the body centre)
     private let drop = SCNNode()      // drop-in animation
     private let slide = SCNNode()     // picker: the carousel row, moved by the swipe
     private let cur = SCNNode()       // picker: the current phone's carousel tilt/recede (renderer)
@@ -454,6 +520,10 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     private var _live = false, _boot = false
     private var _restore: Double?
     private var shownBoot: Bool?
+    /// Renders left to put the off/boot picture on again after a new display material. Set once on a model that was
+    /// just loaded, it did not show (a stage made while iOS boots: the Mac device window, a fresh main window): the
+    /// Apple logo never appeared.
+    private var reshow = 0
     private var shownRestore = -1.0
     private var frameW = Int(PhoneSpec.current.screenPx.width), frameH = Int(PhoneSpec.current.screenPx.height)
 
@@ -470,9 +540,10 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     /// it, so the phones stay where they are on screen; then the glide to the new centre plays (or the finger holds it).
     private var rebaseK = 0
     // Carousel neighbours (picker): slot = base place, fx = tilt/recede set per frame. Read on the render thread.
-    private var neighbors: [(slot: SCNNode, fx: SCNNode, baseX: CGFloat)] = []
+    private var neighbors: [(slot: SCNNode, fx: SCNNode, baseX: CGFloat, w: CGFloat)] = []
     private var neighborKey: [Phone3DNeighbor] = []
-    private var pitchUnits: CGFloat = 1           // slot spacing, model units
+    private var pitchUnits: CGFloat = 1           // slot spacing (average of the two sides), model units
+    private var viewUnits: CGFloat = 1            // the view's width, model units (fade)
     private var grab = Grab.none
     private var last = CGPoint.zero
     private var yaw: CGFloat = 0, pitch: CGFloat = 0
@@ -487,7 +558,10 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         cameraNode.camera!.wantsHDR = false
         scene.rootNode.addChildNode(cameraNode)      // at the origin, looking down -Z
         scene.rootNode.addChildNode(place)
-        place.addChildNode(drop)
+        place.addChildNode(tiltN)
+        tiltN.addChildNode(orient)
+        orient.addChildNode(orientIn)
+        orientIn.addChildNode(drop)
         drop.addChildNode(slide)
         slide.addChildNode(cur)
         cur.addChildNode(idle)
@@ -505,6 +579,7 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         phone?.removeFromParentNode()
         phone = nil; display = nil; displayNode = nil; keys = [:]
         shownBoot = nil; shownRestore = -1; frameSerial = 0   // new display material: show the live frame again
+        reshow = 30
         guard let m = loaded[name] ?? load(name) else { return }
         loaded[name] = m
         turn.addChildNode(m.node)
@@ -544,6 +619,31 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     }
 
     /// Moves and lifts on the screen only test the display mesh, not the whole model (main thread, every touch event).
+#if os(macOS)
+    /// The pointer is over the phone's screen and it takes touches (Real Size / Free, the phone shown).
+    var touching: Bool { if case .screen = grab { return true }; return false }
+    var untouched: Bool { if case .none = grab { return true }; return false }   // nothing took the click   // a finger is down on the screen (pressed cursor)
+    var swiping: Bool { if case .swipe = grab { return true }; return false }
+    /// Over a button that presses (Home, Sleep/Wake, volume) while the phone is up.
+    func overButton(_ view: SCNView, _ p: CGPoint) -> Bool {
+        guard mode == .real || mode == .free else { return false }
+        if let h = view.hitTest(p, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue, .categoryBitMask: 1]).first,
+           ["home_button", "lock_button", "volume_up", "volume_down"].contains(h.node.name ?? "") { return true }
+        return nearKey(view, p) != nil
+    }
+    /// On the phone's body, where a drag moves it (picker swipe) or the window: not the lit screen, not a button.
+    func grabbable(_ view: SCNView, _ p: CGPoint) -> Bool {
+        guard let h = view.hitTest(p, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue, .categoryBitMask: 1]).first
+        else { return false }
+        let up = mode == .real || mode == .free
+        if up, ["display", "home_button", "lock_button", "volume_up", "volume_down"].contains(h.node.name ?? "") { return false }
+        return mode != .free   // Free: a drag turns it
+    }
+    func overScreen(_ view: SCNView, _ p: CGPoint) -> Bool {
+        guard mode == .real || mode == .free else { return false }
+        return view.hitTest(p, options: screenHitOptions).contains { $0.node.name == "display" }
+    }
+#endif
     private var screenHitOptions: [SCNHitTestOption: Any] {
         var o: [SCNHitTestOption: Any] = [.searchMode: SCNHitTestSearchMode.closest.rawValue, .categoryBitMask: 1]
         if let d = displayNode { o[.rootNode] = d }
@@ -690,8 +790,10 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     /// Puts the model's body on `target` (full-screen points) in a view of `size`: the camera sits at the origin, so
     /// the body goes at the depth where it projects to target.height, then across to target's centre. Mode changes
     /// glide there; resizes and zoom jump.
-    func layout(mode newMode: StageMode, target t: CGRect, size s: CGSize) {
+    func layout(mode newMode: StageMode, target t: CGRect, size s: CGSize, roll: Int = 0) {
         guard s.width > 0, s.height > 0, t.height > 0 else { return }
+        let turned = roll != self.roll && mode != nil
+        self.roll = roll
         let changed = mode != nil && newMode != mode
         let first = mode == nil
         if newMode != mode {
@@ -712,8 +814,21 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             }
         }
         mode = newMode; target = t; size = s
+        bodyUnits = PhoneSpec.current.bodyUnits
+        let mid = PlatformFloat(PhoneSpec.current.bodyMidY)
+        if tiltN.position.y != mid { tiltN.position.y = mid; orientIn.position.y = -mid }
         let pos = position()
-        if changed {
+        let angle = PlatformFloat(CGFloat(roll) * .pi / 2)
+        if !turned && orient.eulerAngles.z != angle { orient.eulerAngles.z = angle }   // a stage made while turned
+        if turned {
+            // A quarter turn (Mac rotate): the phone turns about its centre while it glides to the new centre.
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = EmuModel.rotateTime
+            SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            orient.eulerAngles.z = angle
+            place.position = pos
+            SCNTransaction.commit()
+        } else if changed {
             SCNTransaction.begin()
             SCNTransaction.animationDuration = 0.75
             SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
@@ -724,6 +839,18 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         }
     }
 
+    private var roll = 0
+    /// Mac keyboard tilt: radians, + tilts to the left (the left edge leans away, the right edge comes forward), about
+    /// the screen's vertical, whichever way the phone is turned. Set every frame by the window's key handling, which
+    /// eases it.
+    func setTilt(_ a: CGFloat) {
+        let y = PlatformFloat(-a)
+        guard tiltN.eulerAngles.y != y else { return }
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        tiltN.eulerAngles.y = y
+        SCNTransaction.commit()
+    }
     private func position() -> SCNVector3 {
         let ppu = target.height / PhoneSpec.current.bodyUnits                   // points per model unit at the body
         let d = size.height / (2 * tan(Phone3DController.fov / 2 * .pi / 180) * ppu) * zoomF
@@ -755,7 +882,11 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     // MARK: swipe
 
     /// Model units per view point at the body (as position()).
-    private var unitsPerPoint: CGFloat { target.height > 0 ? PhoneSpec.current.bodyUnits / target.height * zoomF : 0.01 }
+    private var unitsPerPoint: CGFloat { target.height > 0 ? bodyUnits / target.height * zoomF : 0.01 }
+    /// The laid-out device's body height in model units. Not PhoneSpec.current: that is already the new device when a
+    /// swap's update() reads the old scale (swipeScale), and iPad mini (8.4 units against ~5) then landed far off and
+    /// glided in a second time.
+    private var bodyUnits = PhoneSpec.current.bodyUnits
 
     /// Moves the row to x (model units), easing out from the finger's speed; then `done` on the main thread.
     private func slideTo(_ x: CGFloat, done: (() -> Void)? = nil) {
@@ -777,14 +908,30 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     /// put it: the swap at the end of a swipe (update()) is then invisible.
     func setNeighbors(_ list: [Phone3DNeighbor]) {
         let key = list.isEmpty || target.height <= 0 ? [] : list
-        guard key != neighborKey || (key.isEmpty == false && pitchUnits != size.width * unitsPerPoint) else { return }
+        // Mac window resize: everything scales together (one points-per-mm for all), so in model units nothing moves
+        // but the view's edges: no rebuild. Rebuilding (new clones) at every step of a drag made resizing crawl.
+        if PhoneView.tight, !key.isEmpty, key.count == neighborKey.count,
+           zip(key, neighborKey).allSatisfy({ $0.offset == $1.offset && $0.model == $1.model }) {
+            viewUnits = (PhoneView.tightVisibleWidth?() ?? size.width) * unitsPerPoint
+            return
+        }
+        guard key != neighborKey || (key.isEmpty == false && viewUnits != (PhoneView.tightVisibleWidth?() ?? size.width) * unitsPerPoint) else { return }
         neighborKey = key
         lock.lock(); let old = neighbors; neighbors = []; lock.unlock()
-        old.forEach { $0.slot.removeFromParentNode() }
+        // Under the scene lock: the render thread may be inside a filter pass on these (carouselFX's fade).
+        SCNTransaction.lock()
+        old.forEach { $0.fx.filters = nil; $0.slot.removeFromParentNode() }
+        SCNTransaction.unlock()
         guard !key.isEmpty else { return }
-        pitchUnits = size.width * unitsPerPoint
+        viewUnits = (PhoneView.tightVisibleWidth?() ?? size.width) * unitsPerPoint
+        curW = target.width * unitsPerPoint
+        // Side by side, a small gap between: as one phone fades out at the view's edge the next is already fading in.
+        // Each side spaced by the two phones' own widths, so a pair is the same distance apart whichever is current
+        // (a swap then moves nothing, iPad mini included).
+        let gap = 0.1 * curW
+        var spans: [CGFloat] = []
         let unitsA = PhoneSpec.current.bodyUnits, ppu = target.height / unitsA
-        var built: [(slot: SCNNode, fx: SCNNode, baseX: CGFloat)] = []
+        var built: [(slot: SCNNode, fx: SCNNode, baseX: CGFloat, w: CGFloat)] = []
         for n in key {
             guard let m = loaded[n.model] ?? load(n.model) else { continue }
             loaded[n.model] = m
@@ -792,7 +939,9 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             let ox = (n.target.midX - target.midX) / ppu
             let oy = (target.midY - n.target.midY) / ppu + PhoneSpec.current.bodyMidY - k * n.bodyMidY
             let slot = SCNNode(), fx = SCNNode()
-            let baseX = CGFloat(n.offset) * pitchUnits
+            let w = n.target.width * unitsPerPoint
+            let baseX = CGFloat(n.offset) * ((curW + w) / 2 + gap)
+            spans.append(abs(baseX))
             slot.position = SCNVector3(PlatformFloat(baseX + ox), PlatformFloat(oy), 0)
             slot.scale = SCNVector3(PlatformFloat(k), PlatformFloat(k), PlatformFloat(k))
             slot.isHidden = true
@@ -801,8 +950,9 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
             fx.addChildNode(c)
             slot.addChildNode(fx)
             slide.addChildNode(slot)
-            built.append((slot, fx, baseX))
+            built.append((slot, fx, baseX, w))   // its width, in this stage's units
         }
+        pitchUnits = spans.isEmpty ? viewUnits : spans.reduce(0, +) / CGFloat(spans.count)
         lock.lock(); neighbors = built; lock.unlock()
     }
 
@@ -833,8 +983,11 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         heading = 0
         if rebaseK != 0 {
             let r = oldUPP > 0 ? unitsPerPoint / oldUPP : 1
-            let shift = CGFloat(rebaseK) * pitchUnits      // pitchUnits is still the old device's here
-            let x = (CGFloat(slide.presentation.position.x) + shift) * r
+            // The slot it came from (the neighbours are still the old device's here).
+            let shift = neighbors.first(where: { ($0.baseX > 0 ? 1 : -1) == rebaseK })?.baseX ?? CGFloat(rebaseK) * pitchUnits
+            // A wheel step sets the row and swaps in one go: nothing drawn yet, so the presentation is still the old place.
+            let at = slide.hasActions ? slide.presentation.position.x : slide.position.x
+            let x = (CGFloat(at) + shift) * r
             slide.removeAllActions()
             slide.position.x = PlatformFloat(x)
             slideStart = (slideStart + shift) * r
@@ -851,24 +1004,42 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
         if mode == .picker { startIdle() }
     }
 
-    /// Cover-flow look, per frame from the row's live offset: off-centre phones turn in and fall back.
+    /// Per frame from the row's live offset: phones slide side by side and fade at the view's edges.
+    /// The current phone's width in stage units (setNeighbors): where it starts to leave the view (fade).
+    private var curW: CGFloat = 0
+    private static let fadeMatrix = "CIColorMatrix"
     private func carouselFX() {
-        lock.lock(); let nb = neighbors, p = max(pitchUnits, 0.001); lock.unlock()
+        lock.lock(); let nb = neighbors, p = max(viewUnits, 0.001), cw = curW; lock.unlock()
         let sx = CGFloat(slide.presentation.position.x)
-        func fx(_ n: SCNNode, _ u: CGFloat) {
-            let c = max(-1.2, min(1.2, u)), a = abs(c)
-            n.eulerAngles = SCNVector3(0, PlatformFloat(-c * 0.5), 0)
-            n.position = SCNVector3(0, 0, PlatformFloat(-a * 1.2))
-            // Off-centre phones shrink (smooth, so the centre one grows in as it arrives).
-            let k = PlatformFloat(1 - 0.3 * min(1, a * a * (3 - 2 * min(1, a))))
-            n.scale = SCNVector3(k, k, k)
+        /// A phone leaving the view fades out instead of being cut off at its edge: fully there while all of it is in
+        /// view, gone soon after its edge reaches the view's (u: its centre's offset in view widths, w: its width / view).
+        /// Alpha through a filter on its image, not node opacity (that draws every part of the model see-through).
+        func fade(_ n: SCNNode, _ u: CGFloat, _ w: CGFloat) {
+            // Starts just before its edge reaches the view's edge; gone once about a quarter of it would be past.
+            let edge = max(0, (1 - w) / 2), u0 = max(0, edge - 0.1 * w), u1 = edge + 0.25 * w
+            let t = max(0, min(1, (abs(u) - u0) / max(u1 - u0, 0.001)))
+            let a = 1 - t * t * (3 - 2 * t)
+            // Never leave a filter on a node that is not drawn: SceneKit's filter pass then reads geometry that was
+            // culled and crashed (C3DCullingContextForcePushGeometryRenderableElementsToVisible). All gone: hidden.
+            let gone = a <= 0.001
+            if n.isHidden != gone { n.isHidden = gone }
+            if a >= 0.999 || gone {
+                if n.filters?.isEmpty == false { n.filters = nil }
+                return
+            }
+            let f: CIFilter
+            if let g = n.filters?.first(where: { $0.name == Phone3DController.fadeMatrix }) { f = g }
+            else { guard let g = CIFilter(name: "CIColorMatrix") else { return }; g.name = Phone3DController.fadeMatrix; n.filters = [g]; f = g }
+            f.setValue(CIVector(x: 0, y: 0, z: 0, w: a), forKey: "inputAVector")
         }
-        fx(cur, sx / p)     // slide is 0 outside the picker (layout), so this is square-on there
+        fade(cur, sx / p, cw / p)   // slide is 0 outside the picker (layout): fully there
         for n in nb {
             let u = (n.baseX + sx) / p
-            let hide = abs(u) > 0.995
+            let hide = abs(u) > 0.5 + n.w / p / 2 + 0.02   // all of it outside the view
+            if hide {
+                if n.fx.filters?.isEmpty == false { n.fx.filters = nil }   // see fade
+            } else { fade(n.fx, u, n.w / p) }
             if n.slot.isHidden != hide { n.slot.isHidden = hide }
-            if !hide { fx(n.fx, u) }
         }
     }
 
@@ -983,7 +1154,7 @@ final class Phone3DController: NSObject, SCNSceneRendererDelegate {
     private static func blackImage(_ px: CGSize) -> CGImage? {
         if let b = black, b.width == Int(px.width), b.height == Int(px.height) { return b }
         let ctx = CGContext(data: nil, width: Int(px.width), height: Int(px.height), bitsPerComponent: 8, bytesPerRow: 0,
-                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         // Fill it: an untouched context's image can fail to upload as a texture on iOS (lcdTex unbound -> white).
         ctx?.setFillColor(CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [0, 0, 0, 1])!)
         ctx?.fill(CGRect(origin: .zero, size: px))
@@ -1090,7 +1261,8 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
             frameW = img.width; frameH = img.height
             show(img)
             shownBoot = nil
-        } else if !live, shownBoot != boot {
+        } else if !live, shownBoot != boot || reshow > 0 {
+            if shownBoot == boot { reshow -= 1 }
             show(boot ? Phone3DController.restoreImage(nil) ?? PlatformColor.black : PlatformColor.black)
             shownBoot = boot
             frameSerial = 0
@@ -1164,7 +1336,7 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         let w = Int(px.width * k), h = Int(px.height * k)
         let dx = CGFloat(w - 640) / 2, dy = CGFloat(h - 960) / 2
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         ctx.setFillColor(CGColor(gray: 0, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         if let b = flat ? bootFlatCG ?? bootCG : bootCG { ctx.draw(b, in: CGRect(x: dx, y: dy, width: 640, height: 960)) }
@@ -1223,7 +1395,7 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
 
     // MARK: input (view points; y grows downward in `q` for both platforms, see Phone3DSCNView)
 
-    private var turnable: Bool { mode == .free || mode == .restore }
+    private var turnable: Bool { mode == .free || (mode == .restore && !PhoneView.tight) }   // Mac window: no room to turn
 
     /// taps: click/tap count. A double tap resets the view only off the screen and buttons, so Home double-presses
     /// (app switcher) and quick screen taps still reach iOS.
@@ -1237,6 +1409,12 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         switch name {
         case "display" where up:
             grab = .screen
+#if os(macOS)
+            // Option-drag: two fingers, mirrored around the centre (pinch); Option+Shift-drag: side by side (pan), as
+            // the 2D screen view (native/host/display_macapp.mm).
+            let mods = NSEvent.modifierFlags
+            second = mods.contains(.option) ? (pan: mods.contains(.shift), dx: 0) : nil
+#endif
             touch(0, hits[0], id: id)
         case "home_button" where up: press(.home)
         case "lock_button" where up: press(.power)
@@ -1245,17 +1423,11 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         default:
             if up, let t = edgeTouch(view, p, phase: 0, id: id, band: true) {
                 grab = .screen                      // just above/below the screen: an edge swipe (Control Center)
-                backend.touches([t])
+                sendScreen([t])
             }
             else if up, let b = nearKey(view, p) { press(b) }
             else if taps == 2 && (mode == .free || mode == .restore) { reset(); grab = .none }
-            else if mode == .picker && onSwipe != nil {
-                grab = .swipe; swipeX = q.x; swipeV = 0; lastT = CACurrentMediaTime()
-                slideStart = CGFloat(slide.presentation.position.x)
-                slide.removeAllActions()
-                slide.position.x = PlatformFloat(slideStart)
-                stopIdle(0.2)   // neighbours have no sway: the centre phone must be straight before a swap
-            }
+            else if mode == .picker && onSwipe != nil { beginSwipe(at: q.x) }
             else if turnable { grab = .turn; turn.removeAllActions() }
             else { grab = .none }
         }
@@ -1277,7 +1449,7 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         case .screen:
             if let h = view.hitTest(p, options: screenHitOptions)
                 .first(where: { $0.node.name == "display" }) { touch(1, h, id: id) }
-            else if let t = edgeTouch(view, p, phase: 1, id: id, band: false) { backend.touches([t]) }
+            else if let t = edgeTouch(view, p, phase: 1, id: id, band: false) { sendScreen([t]) }
         default: break
         }
         last = q
@@ -1288,7 +1460,7 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         case .screen:
             if let h = view.hitTest(p, options: screenHitOptions)
                 .first(where: { $0.node.name == "display" }) { touch(2, h, id: id) }
-            else { let l = lastTouch[id] ?? (0, 0); backend.touches([ScreenTouch(id: id, phase: 2, x: l.x, y: l.y)]) }
+            else { let l = lastTouch[id] ?? (0, 0); sendScreen([ScreenTouch(id: id, phase: 2, x: l.x, y: l.y)]) }
             lastTouch[id] = nil
         case .button(let b):
             backend.button(b, down: false)
@@ -1316,6 +1488,59 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
         }
         grab = .none
     }
+
+    /// Picker: a sideways drag of the carousel starts (mouse on the model, or two fingers on a trackpad).
+    private func beginSwipe(at x: CGFloat) {
+        grab = .swipe; swipeX = x; swipeV = 0; lastT = CACurrentMediaTime()
+        last = CGPoint(x: x, y: 0)
+        slideStart = CGFloat(slide.presentation.position.x)
+        slide.removeAllActions()
+        slide.position.x = PlatformFloat(slideStart)
+        stopIdle(0.2)   // neighbours have no sway: the centre phone must be straight before a swap
+    }
+
+#if os(macOS)
+    // Picker on a trackpad: a two-finger sideways scroll moves the carousel like a drag (the fingers' way, whatever
+    // the scroll direction setting); a mouse wheel notch steps one device. Elsewhere it zooms Free.
+    private var scrollX: CGFloat = 0
+    private var scrollState = 0   // 0 deciding, 1 swiping, 2 not ours (vertical)
+    private var wheelT: CFTimeInterval = 0
+    func scroll(_ view: SCNView, _ e: NSEvent) {
+        guard mode == .picker, onSwipe != nil else {
+            if mode == .free { zoom(1 - e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 0.004 : 0.04)) }
+            return
+        }
+        if !e.momentumPhase.isEmpty { return }   // the coast after lifting: the throw is already decided
+        if e.hasPreciseScrollingDeltas && !(e.phase.isEmpty && e.momentumPhase.isEmpty) {   // no phases: a step, as a wheel
+            let dx = e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX, dy = e.scrollingDeltaY
+            if e.phase == .began { scrollState = 0; scrollX = 0 }
+            if e.phase == .changed || e.phase == .began {
+                if scrollState == 0 {
+                    if abs(dx) > abs(dy) && abs(dx) > 0.5 { beginSwipe(at: 0); scrollState = 1 }
+                    else if abs(dy) > abs(dx) { scrollState = 2 }
+                }
+                if scrollState == 1, case .swipe = grab {
+                    scrollX += dx
+                    moved(view, hit: .zero, at: CGPoint(x: scrollX, y: 0))
+                }
+            }
+            if e.phase == .ended || e.phase == .cancelled {
+                if scrollState == 1, case .swipe = grab { up(view, hit: .zero) }
+                scrollState = 0
+            }
+        } else {
+            let d = e.scrollingDeltaX != 0 ? -e.scrollingDeltaX : -e.scrollingDeltaY
+            let now = CACurrentMediaTime()
+            guard d != 0, now - wheelT > 0.35, unitsPerPoint > 0 else { return }
+            wheelT = now
+            // Past half a slot and let go: the glide to the next device.
+            beginSwipe(at: 0)
+            moved(view, hit: .zero, at: CGPoint(x: (d > 0 ? 0.6 : -0.6) * pitchUnits / unitsPerPoint, y: 0))
+            lastT = 0   // no throw
+            up(view, hit: .zero)
+        }
+    }
+#endif
 
     func zoom(_ by: CGFloat) {
         guard mode == .free || mode == .restore else { return }
@@ -1348,7 +1573,28 @@ _surface.diffuse = float4(saturate(c * mix(float3(1.0), m, ks) * mix(1.0, mv, kr
 
     private var lastTouch: [UInt64: (x: Int, y: Int)] = [:]
     private func touch(_ phase: Int, _ h: SCNHitTestResult, id: UInt64) {
-        backend.touches([screenTouch(phase, h, id: id)])
+        sendScreen([screenTouch(phase, h, id: id)])
+    }
+#if os(macOS)
+    /// Option-drag on the display: the second finger (id 1) follows the mouse finger (id 0). dx: pan offset, fixed at
+    /// the press (a quarter screen to the side, the other side near the right edge).
+    private var second: (pan: Bool, dx: Int)?
+#endif
+    private func sendScreen(_ ts: [ScreenTouch]) {
+#if os(macOS)
+        if var s = second, frameW > 0, frameH > 0 {
+            var out = ts
+            for t in ts where t.id == 0 {
+                if t.phase == 0 { s.dx = max(1, frameW / 4) * (t.x + frameW / 4 >= frameW ? -1 : 1); second = s }
+                let x1 = s.pan ? t.x + s.dx : frameW - 1 - t.x, y1 = s.pan ? t.y : frameH - 1 - t.y
+                out.append(ScreenTouch(id: 1, phase: t.phase, x: max(0, min(frameW - 1, x1)), y: max(0, min(frameH - 1, y1))))
+                if t.phase == 2 { second = nil }
+            }
+            backend.touches(out)
+            return
+        }
+#endif
+        backend.touches(ts)
     }
     private func screenTouch(_ phase: Int, _ h: SCNHitTestResult, id: UInt64) -> ScreenTouch {
         let uv = h.textureCoordinates(withMappingChannel: 0)
@@ -1443,6 +1689,34 @@ typealias PlatformFloat = CGFloat   // SCNVector3 component
 
 final class Phone3DSCNView: SCNView {
     var active = true   // setActive: false while hidden under Adaptive
+    /// Mac device window: no backdrop. The layer is made late, so it is set again once the view is in a window.
+    var clear = false { didSet { seeThrough() } }
+    private func seeThrough() {
+        guard clear else { return }
+        backgroundColor = .clear
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = .clear
+    }
+    /// The window is about to change size at once around a phone that stays put (top centre, picker <-> running):
+    /// until the next frame is drawn, keep the last one where it was instead of stretching it. Only then: in a live
+    /// resize the stretched old frame is what scales the phone with the window until SceneKit draws the next.
+    func holdForResize() {
+        layerContentsPlacement = .top
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.layerContentsPlacement = .scaleAxesIndependently }
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow(); seeThrough()
+        if clear, window != nil { Phone3DSCNView.stage = self }
+    }
+    /// The see-through window's stage (apprt/mac StageWindowController: clicks pass through where no phone is).
+    static weak var stage: Phone3DSCNView?
+    /// Window point (AppKit, window coordinates) on the shown phone.
+    func phone(at windowPoint: CGPoint) -> Bool {
+        let p = convert(windowPoint, from: nil)
+        guard bounds.contains(p) else { return false }
+        return !hitTest(p, options: [.categoryBitMask: 1, .searchMode: SCNHitTestSearchMode.any.rawValue]).isEmpty
+    }
     weak var ctl: Phone3DController?
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -1455,10 +1729,51 @@ final class Phone3DSCNView: SCNView {
     override func mouseDown(with e: NSEvent) {
         let (p, q) = pts(e)
         ctl?.down(self, hit: p, at: q, taps: e.clickCount)
+        if ctl?.touching == true { TouchCursor.press(true) }
+        else if ctl?.swiping == true { NSCursor.closedHand.set() }
+        else if ctl?.untouched == true, window?.isMovableByWindowBackground == true {
+            if ctl?.grabbable(self, p) == true { NSCursor.closedHand.set() }
+            window?.performDrag(with: e)   // returns on release
+            pointer(e)
+        }
     }
-    override func mouseDragged(with e: NSEvent) { let (p, q) = pts(e); ctl?.moved(self, hit: p, at: q) }
-    override func mouseUp(with e: NSEvent) { ctl?.up(self, hit: pts(e).0) }
-    override func scrollWheel(with e: NSEvent) { ctl?.zoom(1 - e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 0.004 : 0.04)) }
+    // Over the lit screen: a fingertip-sized circle cursor instead of the arrow.
+    private var tracking: NSTrackingArea?
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+    override func mouseMoved(with e: NSEvent) { pointer(e) }
+    override func mouseExited(with e: NSEvent) { NSCursor.arrow.set() }
+    private func pointer(_ e: NSEvent) {
+        // Over the lit screen: the touch circle. On the body, where a drag moves the phone or the window: an open hand.
+        let p = convert(e.locationInWindow, from: nil)
+        // Something over the phone here (Settings card, bar): its cursor, not the phone's. Tracking areas still send
+        // this view the moves under it.
+        if let top = window?.contentView?.hitTest(e.locationInWindow), top !== self, !top.isDescendant(of: self) {
+            // A resize edge keeps its own cursor (setting the arrow here on every move flashed it away).
+            if !(top is OwnsCursor) { NSCursor.arrow.set() }
+            return
+        }
+        (ctl?.overScreen(self, p) == true ? TouchCursor.current
+            : ctl?.overButton(self, p) == true ? NSCursor.pointingHand
+            : ctl.map { $0.grabbable(self, p) && window?.isMovableByWindowBackground == true } == true ? NSCursor.openHand
+            : NSCursor.arrow).set()
+    }
+    override func mouseDragged(with e: NSEvent) {
+        let (p, q) = pts(e); ctl?.moved(self, hit: p, at: q)
+        if ctl?.touching == true { TouchCursor.current.set() } else if ctl?.swiping == true { NSCursor.closedHand.set() }
+    }
+    override func mouseUp(with e: NSEvent) {
+        let was = ctl?.touching == true
+        ctl?.up(self, hit: pts(e).0)
+        if was { TouchCursor.press(false, over: ctl?.overScreen(self, pts(e).0) == true) } else { pointer(e) }
+    }
+    override func scrollWheel(with e: NSEvent) { ctl?.scroll(self, e) }
     override func magnify(with e: NSEvent) { ctl?.zoom(1 - e.magnification) }
 }
 
@@ -1479,10 +1794,13 @@ struct Phone3DScene: NSViewRepresentable {
     var preload: [String] = []   // every device's model: loaded in the background so a swipe never waits on disk
     var active = true            // false: hidden under Adaptive (Stage3DView.active), rendering paused
     var silent = false           // ring/silent switch: models with a mute_switch node show it (iPhone 5 / 5s)
+    var clear = false            // Mac device window: no backdrop, the window shows through around the model
+    var roll = 0                 // Mac: quarter turns (EmuModel.rotation)
     func makeCoordinator() -> Phone3DController { Phone3DController(backend: backend) }
     func makeNSView(context: Context) -> SCNView {
         let v = Phone3DSCNView(frame: .zero, options: nil)
         configure(v, context.coordinator)
+        v.clear = clear
         return v
     }
     func updateNSView(_ v: SCNView, context: Context) { update(context.coordinator, self); setActive(v, active); setRate(v, mode) }
@@ -1564,6 +1882,8 @@ struct Phone3DScene: UIViewRepresentable {
     var preload: [String] = []   // every device's model: loaded in the background so a swipe never waits on disk
     var active = true            // false: hidden under Adaptive (Stage3DView.active), rendering paused
     var silent = false           // ring/silent switch: models with a mute_switch node show it (iPhone 5 / 5s)
+    var clear = false            // Mac device window only
+    var roll = 0                 // Mac only (the iPhone host turns itself)
     func makeCoordinator() -> Phone3DController { Phone3DController(backend: backend) }
     func makeUIView(context: Context) -> SCNView {
         let v = Phone3DSCNView(frame: .zero, options: nil)
@@ -1643,13 +1963,13 @@ private func update(_ c: Phone3DController, _ s: Phone3DScene) {
         SCNTransaction.begin()
         SCNTransaction.disableActions = true
         c.setModel(s.model)
-        c.layout(mode: s.mode, target: s.target, size: s.size)
+        c.layout(mode: s.mode, target: s.target, size: s.size, roll: s.roll)
         c.recentre(oldUPP: oldUPP)
         c.setNeighbors(s.neighbors)
         SCNTransaction.commit()
     } else {
         c.setModel(s.model)
-        c.layout(mode: s.mode, target: s.target, size: s.size)
+        c.layout(mode: s.mode, target: s.target, size: s.size, roll: s.roll)
         c.setNeighbors(s.neighbors)
     }
     c.setScreen(live: s.phase == .running, boot: s.phase == .booting, restore: s.restore)

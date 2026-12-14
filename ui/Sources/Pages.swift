@@ -236,6 +236,9 @@ struct DeviceOptionsSection: View {
 
     var body: some View {
         Section {
+#if os(macOS)
+            macRows
+#else
             Button(role: .destructive) { if !erased { confirmErase = true } } label: {
                 HStack {
                     Label("Reset Device", systemImage: "arrow.counterclockwise").opacity(erased ? 0.4 : 1)
@@ -293,6 +296,7 @@ struct DeviceOptionsSection: View {
                     }
                 }
             }
+#endif
         } header: {
             Text(m.deviceName)
         } footer: {
@@ -351,6 +355,54 @@ struct DeviceOptionsSection: View {
         }
     }
 }
+
+#if os(macOS)
+extension DeviceOptionsSection {
+    /// Mac: a title and a line of explanation on the left, the action on the right (no info buttons).
+    @ViewBuilder var macRows: some View {
+        LabeledContent {
+            Button(erased ? "Resets at Next Start" : "Reset…", role: .destructive) { confirmErase = true }.disabled(erased)
+        } label: {
+            Text("Reset Device")
+            Text("Deletes your settings, apps and data and starts iOS \(m.osVersion) fresh, like a new \(m.device.kind).")
+        }
+        LabeledContent {
+            Button("Erase…", role: .destructive) { confirmWipe = true }.disabled(wipeBusy)
+        } label: {
+            Text("Erase Device")
+            Text("Deletes the downloaded iOS itself, to free space or fix a broken download. It can be restored again.")
+        }
+        LabeledContent {
+            if jbBusy { ProgressView().controlSize(.small) }
+            else if m.jailbreak == .done { Text("Jailbroken").foregroundStyle(.secondary) }
+            else { Button(m.jailbreak == .failed ? "Try Again…" : "Jailbreak…") { confirmJB = true }.disabled(m.jailbreak == .pending) }
+        } label: {
+            Text("Jailbreak")
+            Text("Installs Cydia (8 MB download) in iOS \(m.osVersion).")
+        }
+        if m.jailbreak == .done {
+            LabeledContent {
+                Button(m.safeModeQueued ? "Queued" : "Restart…") { confirmSafe = true }.disabled(m.safeModeQueued)
+            } label: {
+                Text("Restart in Safe Mode")
+                Text("SpringBoard starts once without tweaks, so a bad one can be removed in Cydia.")
+            }
+        }
+        if m.touchID {
+            Toggle(isOn: $m.fingerKnown) {
+                Text("Enrolled Finger")
+                Text("Clicking Home is a known finger on Touch ID. Off: an unknown finger. Option-click presses Home with no finger.")
+            }
+        }
+        if m.precompileAvailable {
+            Toggle(isOn: $m.precompile) {
+                Text("Precompiled System Code")
+                Text("Keeps translated system code after the first start, so later starts use less CPU. Applies at the next start.")
+            }
+        }
+    }
+}
+#endif
 
 /// IPA file types for the picker: the system's .ipa type when it has one, else any file named *.ipa.
 let ipaTypes: [UTType] = [UTType("com.apple.itunes.ipa"), UTType(filenameExtension: "ipa")].compactMap { $0 }

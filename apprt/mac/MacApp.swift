@@ -80,6 +80,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingIPAs: [URL] = []
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        StageWindowController.shared.front()
+        return false
+    }
+
+    /// The app's one window (apprt/mac/MacUI.swift); no SwiftUI window scene.
+    func applicationDidFinishLaunching(_ n: Notification) {
+        guard let m = AppDelegate.model else { return }
+        // One layout on the Mac: the window is the size (Best Fit). Older settings may hold Adaptive / Real / Free.
+        m.startView = .fit
+        m.displayMode = .fit
+        StageWindowController.shared.open(m)
+        flushPending()
+    }
 
     // .ipa opened from Finder (Info.plist CFBundleDocumentTypes) or dropped on the Dock icon.
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -108,17 +122,11 @@ struct PurplishMacApp: App {
         _model = StateObject(wrappedValue: m)
     }
 
+    // The window is AppKit's (AppDelegate.applicationDidFinishLaunching). A scene is still needed for the menus;
+    // Settings never opens (the app's Settings… is replaced with the sheet).
     var body: some Scene {
-        Window("Purplish", id: "main") {
-            RootView()
-                .environmentObject(model)
-                .frame(minWidth: 360, idealWidth: 440, minHeight: 640, idealHeight: 880)
-                .background(Color.black)
-                .onAppear { delegate.flushPending() }
-        }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 440, height: 880)
-        .commands { DeviceCommands(m: model) }
+        Settings { EmptyView() }
+            .commands { DeviceCommands(m: model) }
     }
 }
 
@@ -129,33 +137,26 @@ struct DeviceCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
-            Button("Settings…") { m.tab = .settings; m.path = []; m.showSettings = true }
-                .keyboardShortcut(",", modifiers: .command)
+            Button("Settings…") { m.showSettings = true }.keyboardShortcut(",", modifiers: .command)
         }
         CommandGroup(replacing: .newItem) {
-            Button("Install App…") { pickIPA() }.keyboardShortcut("o", modifiers: .command)
+            Button("Install App…") { MacActions.pickIPA(m) }.keyboardShortcut("o", modifiers: .command)
                 .disabled(!m.canInstall)
         }
         CommandGroup(after: .saveItem) {
-            Button("Save Screenshot") { screenshot() }.keyboardShortcut("s", modifiers: .command).disabled(!up)
+            Button("Save Screenshot") { MacActions.screenshot() }.keyboardShortcut("s", modifiers: .command).disabled(!up)
             Divider()
             Button("Show Purplish Folder in Finder") {
                 NSWorkspace.shared.open(URL(fileURLWithPath: String(cString: purplish_state_dir())))
             }
         }
-        CommandGroup(before: .toolbar) {
-            Picker("Display", selection: Binding(get: { m.displayMode },
-                                                 set: { v in withAnimation(.easeInOut(duration: 0.25)) { m.displayMode = v } })) {
-                ForEach(DisplayMode.allCases.filter { $0 == .adaptive || Phone3DController.available }, id: \.self) { d in
-                    Text(d.title).tag(d)
-                }
-            }
-            .pickerStyle(.inline)
-            Divider()
-        }
         CommandMenu("Device") {
             Button("Home") { tap(.home) }.keyboardShortcut("h", modifiers: [.command, .shift]).disabled(!up)
             Button("Sleep/Wake") { tap(.power) }.keyboardShortcut("l", modifiers: .command).disabled(!up)
+            Divider()
+            Button(m.rotation == 0 ? "Rotate to Landscape" : "Rotate to Portrait") { MacActions.rotate(m) }
+                .keyboardShortcut(.rightArrow, modifiers: .command)
+                .disabled(!MacActions.canRotate(m))
             Divider()
             Button("Volume Up") { tap(.volUp) }.keyboardShortcut(.upArrow, modifiers: .command).disabled(!up)
             Button("Volume Down") { tap(.volDown) }.keyboardShortcut(.downArrow, modifiers: .command).disabled(!up)
@@ -164,28 +165,13 @@ struct DeviceCommands: Commands {
             Button("Power On \(m.deviceName)") { m.start() }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(!(m.phase == .ready || m.phase == .off))
+            // As the corner menu: iOS shuts down itself, or the host ends it at once (pulling the battery).
+            Button("Shut Down") { _ = m.backend.shutDown(force: false) }.disabled(m.phase != .running)
+            Button("Force Shut Down") { _ = m.backend.shutDown(force: true) }
+                .keyboardShortcut("q", modifiers: [.command, .option, .shift])
+                .disabled(m.phase != .running)
         }
     }
 
-    private func tap(_ b: HWButton) {
-        m.backend.button(b, down: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { m.backend.button(b, down: false) }
-    }
-
-    private func pickIPA() {
-        let p = NSOpenPanel()
-        p.allowsMultipleSelection = false
-        p.canChooseDirectories = false
-        p.allowedContentTypes = ipaTypes
-        p.message = "Choose an iOS app (.ipa) to install"
-        if p.runModal() == .OK, let u = p.urls.first { m.installIPA(from: u) }
-    }
-
-    private func screenshot() {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        let desk = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
-        let url = desk.appendingPathComponent("Purplish \(f.string(from: Date())).png")
-        _ = purplish_save_png(url.path)
-    }
+    private func tap(_ b: HWButton) { MacActions.tap(m, b) }
 }

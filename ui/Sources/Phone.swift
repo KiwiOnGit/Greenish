@@ -8,10 +8,12 @@ import UIKit
 /// sheet. Without the 3D model in the bundle: the old startup list over the drawn phone.
 struct RootView: View {
     @EnvironmentObject var m: EmuModel
+    @Environment(\.clearStage) private var clearStage
 
     var body: some View {
         ZStack {
-            PhoneView()
+            // Mac device window: only the 3D phone; the 2D one under it (black backdrop, drawn body) stays out of sight.
+            PhoneView().opacity(clearStage ? 0 : 1)
             if Phone3DController.available {
                 // Always in the tree (hidden and paused under Adaptive): coming back needs no reload, so no black gap.
                 let on = !m.showPhone || !m.adaptive
@@ -32,7 +34,9 @@ struct RootView: View {
         .onChange(of: !Phone3DController.available || (m.showPhone && m.adaptive)) { on in   // 1-arg form: iOS 16
             m.backend.setScreenShown(on)
         }
-        .sheet(isPresented: $m.showSettings) { StartNav(inSheet: true).environmentObject(m).sheetFrame() }
+        .sheet(isPresented: PlatformInfo.windowChrome ? .constant(false) : $m.showSettings) {   // Mac: a Settings window
+            StartNav(inSheet: true).environmentObject(m).sheetFrame()
+        }
     }
 }
 
@@ -112,10 +116,20 @@ struct PhoneSpec: Hashable {
 }
 
 /// Points per millimetre on this display, from its pixel density (native pixels per point).
-/// Mac: no cap, the phone fills the window.
+/// Mac: from the physical size the display reports (EDID), for the screen the window is on, so Real Size is 1:1 with
+/// a real iPhone held to the screen. A display that reports no size (some projectors, TVs): no cap, the phone fills
+/// the window.
 enum HostDisplay {
 #if os(macOS)
-    static let ptPerMM: CGFloat = .greatestFiniteMagnitude
+    static var ptPerMM: CGFloat {
+        guard let screen = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main,
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        else { return .greatestFiniteMagnitude }
+        let mm = CGDisplayScreenSize(id)   // the display's own size; the points span all of it at any scaled mode
+        guard mm.width > 20 else { return .greatestFiniteMagnitude }
+        let k = screen.frame.width / mm.width
+        return k > 0.5 && k < 20 ? k : .greatestFiniteMagnitude
+    }
 #else
     static let ptPerMM: CGFloat = {
         var u = utsname(); uname(&u)
@@ -145,6 +159,7 @@ enum HostDisplay {
 /// switch on the drawn phone work; the menu button (top right) has them too, plus settings.
 struct PhoneView: View {
     @EnvironmentObject var m: EmuModel
+    @Environment(\.clearStage) private var clearStage
     @State private var menuOpen = false
 
     /// Where things go, in full-screen points. One view tree for both modes, so the shared screen view is
@@ -200,8 +215,8 @@ struct PhoneView: View {
                         HoldGlassButton(symbol: "plus", width: 22, label: "Volume Up") { m.backend.button(.volUp, down: $0) }
                     }
                     if !column { Spacer(minLength: 0) }
-                    CornerMenu(open: $menuOpen)
-                    if m.adaptive {
+                    if !PlatformInfo.windowChrome { CornerMenu(open: $menuOpen) }
+                    if m.adaptive && !PlatformInfo.windowChrome {   // Mac: Sleep/Wake is in the toolbar
                         HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { m.backend.button(.power, down: $0) }
                     }
                     if m.adaptive && column {
@@ -219,7 +234,7 @@ struct PhoneView: View {
             .ignoresSafeArea()
             .animation(.easeInOut(duration: 0.3), value: place)
         }
-        .background(Color.black.ignoresSafeArea())
+        .background((clearStage ? Color.clear : Color.black).ignoresSafeArea())
         .phoneScreenChrome()
     }
 
@@ -243,10 +258,10 @@ struct PhoneView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(width: home + 24, height: 1)   // the Home button
             HStack(spacing: 10) {
-                if keys {
+                if keys && !PlatformInfo.windowChrome {
                     HoldGlassButton(symbol: "power", width: 22, label: "Sleep/Wake") { press(.power, $0) }
                 }
-                CornerMenu(open: $menuOpen, keys: place == .hidden)
+                if !PlatformInfo.windowChrome { CornerMenu(open: $menuOpen, keys: place == .hidden) }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -295,7 +310,7 @@ struct PhoneView: View {
     static let columnTop: CGFloat = 76
 
     static func barTop(_ ins: EdgeInsets, adaptive: Bool) -> CGFloat {
-        PlatformInfo.isMac ? 8 : ins.top > 40 ? (adaptive ? ins.top : 16) : ins.top + 8
+        PlatformInfo.isMac ? ins.top + 8 : ins.top > 40 ? (adaptive ? ins.top : 16) : ins.top + 8
     }
 
     /// Adaptive: the iOS screen (device aspect) takes the full width, the Home button centred below it. No drawn body
@@ -304,7 +319,7 @@ struct PhoneView: View {
         // Bottom-aligned: Home button just above the host's home indicator, screen just above it with a small gap.
         // below the top bar (volume, menu, Sleep/Wake: glass buttons ~36 pt tall), so it never covers the status bar
         // (side column host: the buttons are beside the screen, not above it; no top bar: they sit beside Home)
-        let topGap = PlatformInfo.isMac ? 46 : PhoneView.sideColumn(ins) || !bar ? max(ins.top, 8) + 8 : PhoneView.barTop(ins, adaptive: true) + 44
+        let topGap = PlatformInfo.isMac ? ins.top + 18 : PhoneView.sideColumn(ins) || !bar ? max(ins.top, 8) + 8 : PhoneView.barTop(ins, adaptive: true) + 44
         // iPhone: the indicator is ~13 pt tall from the edge. iPad: the inset (20 pt) is the indicator itself.
         let bottomGap = PlatformInfo.isMac ? 10 : PlatformInfo.isPad ? max(ins.bottom, 8) + 2 : ins.bottom > 0 ? max(ins.bottom - 12, 8) : 8
         let gap: CGFloat = 12
@@ -320,6 +335,20 @@ struct PhoneView: View {
     /// iPhone 4 at real size.
     /// Also places the 3D phone in Real Size (Phone3D.swift). width: the safe-area width.
     /// fit (Best Fit): the whole body at the bottom, never trimmed: real size when it fits, else scaled down to fit.
+    /// Mac device window: the window hugs the phone, so the stage leaves only a hair of margin (set while it is open;
+    /// the main window's stage is not shown then).
+    static var tight = false
+    static let tightSide: CGFloat = 4, tightVert: CGFloat = 4   // total, both sides / top + bottom
+    /// Mac window: the phone's scale (points per mm) for a device, set by the window. The phone is drawn at it in
+    /// every mode, whatever the window's size right now: while the window animates between the picker and the phone
+    /// (or resizes), the phone stays put instead of following the window's changing shape.
+    static var tightScale: ((PhoneSpec) -> CGFloat)?
+    /// Mac window: the 3D view runs under the bar (so a phone turning in the picker is never cut at the top); the
+    /// phone starts this far down.
+    static var tightTop: CGFloat = 0
+    /// Mac window: how wide the window shows the stage (the stage can be wider: room for a landscape phone). The
+    /// picker's phones fade out at this width's edges.
+    static var tightVisibleWidth: (() -> CGFloat)?
     static func realLayout(width gw: CGFloat, W: CGFloat, H: CGFloat, ins: EdgeInsets, fit: Bool = false) -> Layout {
         // Host with a home indicator: the phone sits low, the Home button rests just above the
         // indicator and the chin runs off the bottom edge, so fit only needs body top to Home button
@@ -329,29 +358,32 @@ struct PhoneView: View {
         // only past that does it shrink.
         // iPad, or a wide host with room for the whole body at full size (open iPhone Duo, 669 pt): the whole body,
         // centred in the window, like the Mac.
-        let k0 = min(HostDisplay.ptPerMM, (gw - (PlatformInfo.isMac ? 40 : 8)) / (PhoneSpec.current.bodyW + 2))
+        let cap = fit && PlatformInfo.isMac ? .greatestFiniteMagnitude : HostDisplay.ptPerMM   // Mac Best Fit: fill the window
+        let k0 = min(cap, (gw - (tight ? tightSide : PlatformInfo.isMac ? 40 : 8)) / (PhoneSpec.current.bodyW + 2))
         let padGaps = max(ins.bottom, 8) + 8 + max(ins.top, 8) + 48
         let pad = PlatformInfo.isPad || (!PlatformInfo.isMac && (fit || W >= 600 && (0.7 + PhoneSpec.current.bodyH) * k0 <= H - padGaps))
         let whole = ins.bottom == 0 || pad
         // Mac: room for the window buttons and the menu button above the phone, a margin below and at the sides.
         // Best Fit: as big as it can be, the body may run under the corner menu; just clear of the home bar.
-        let bottomGap: CGFloat = PlatformInfo.isMac ? 18 : fit ? max(ins.bottom - 12, 8) : pad ? max(ins.bottom, 8) + 8 : whole ? 6 : max(ins.bottom, 8) + 4
+        let bottomGap: CGFloat = tight ? tightVert / 2 : PlatformInfo.isMac ? 18 : fit ? max(ins.bottom - 12, 8) : pad ? max(ins.bottom, 8) + 8 : whole ? 6 : max(ins.bottom, 8) + 4
         // iPad: below the corner menu (glass button, ~40 pt from the top).
         // Side column host (closed iPhone Duo): the menu is beside the phone, not above it.
-        let topGap = PlatformInfo.isMac ? 46 : fit ? max(ins.top, 8) + 8 : pad ? max(ins.top, 8) + (sideColumn(ins) ? 8 : 48) : ins.top + 6
+        let topGap = tight ? tightTop + tightVert / 2 : PlatformInfo.isMac ? ins.top + 18 : fit ? max(ins.top, 8) + 8 : pad ? max(ins.top, 8) + (sideColumn(ins) ? 8 : 48) : ins.top + 6
         let avail = H - bottomGap - topGap
         let shown = 0.7 + (whole ? PhoneSpec.current.bodyH : PhoneSpec.current.homeY + PhoneSpec.current.homeD / 2)   // 0.7: Sleep/Wake bump
         let over = max(0, shown - avail / k0)
         let trim = pad ? 0 : min(over, PhoneSpec.current.maxTrim)
         let trimChin = whole && !pad ? min(over - trim, PhoneSpec.current.maxTrimChin) : 0
-        let k = min(k0, avail / (shown - trim - trimChin))
+        let kFit = min(k0, avail / (shown - trim - trimChin))
+        let k: CGFloat = tight ? tightScale?(PhoneSpec.current) ?? CGFloat(kFit) : CGFloat(kFit)
         let top = PhoneSpec.current.screenTop - trim                             // body top to screen top, mm
         let chin = PhoneSpec.current.bodyH - PhoneSpec.current.screenTop - PhoneSpec.current.screenH // screen bottom to body bottom, mm
         let homeOff = (PhoneSpec.current.homeY - PhoneSpec.current.screenTop - PhoneSpec.current.screenH) * (chin - trimChin) / chin
         let bw = PhoneSpec.current.bodyW * k, bh = (PhoneSpec.current.bodyH - trim - trimChin) * k
         // Best Fit: scaled to fit but resting at the bottom, like Real Size (spare room goes above it). iPad and wide
         // hosts at real size: centred.
-        let by = pad ? topGap + max(0, avail - bh) * (fit ? 1 : 0.5)
+        let by = tight ? topGap + 0.7 * k   // Mac window: at the top, under the Sleep/Wake bump (the window grows below it for the picker panel)
+               : pad ? topGap + max(0, avail - bh) * (fit ? 1 : 0.5)
                : whole ? H - bottomGap - bh
                        : H - bottomGap - PhoneSpec.current.homeD * k / 2 - (top + PhoneSpec.current.screenH + homeOff) * k
         let sh = PhoneSpec.current.screenH * k
