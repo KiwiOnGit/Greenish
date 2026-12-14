@@ -616,6 +616,9 @@ struct Pool {
     // memory comes only from pages that are still resident (freed, not given back), so it costs no footprint;
     // below kBootFloor of live code the pool is never refused (iOS itself needs ~140 MB at Home).
     std::atomic<int> gov_level{0};
+    // Set when red would end the run (no app left to close, purplish_jit_pool_relax): new code may take given-back
+    // pages again until the governor leaves red. A little more footprint beats stopping iOS.
+    std::atomic<bool> tight_off{false};
     static constexpr size_t kBootFloor = 160u << 20;
     unsigned long long gov_refusals = 0;
     bool resident_range(size_t off, size_t len) const {
@@ -634,7 +637,8 @@ struct Pool {
     bool alloc(size_t len, size_t hint, size_t* out) {
         size_t best_i = SIZE_MAX, best_off = 0, best_d = SIZE_MAX, best_len = SIZE_MAX;
         bool best_in = false;
-        const bool tight = gov_level.load(std::memory_order_relaxed) >= 2 && live >= kBootFloor;
+        const bool tight = gov_level.load(std::memory_order_relaxed) >= 2 && live >= kBootFloor &&
+                           !tight_off.load(std::memory_order_relaxed);
         auto consider = [&](size_t i, size_t off, size_t slice_len) {
             if (tight && !resident_range(off, len)) return;   // would need new resident pages
             const size_t d = hint == SIZE_MAX ? 0 : (off > hint ? off - hint : hint - off);
@@ -787,6 +791,7 @@ void gov_loop() {
                     names[level], names[l], a, gov_footprint_mb(), live / 1048576.0, given / 1048576.0);
             level = l;
             g_pool.gov_level.store(l, std::memory_order_relaxed);
+            if (l < 2) g_pool.tight_off.store(false, std::memory_order_relaxed);
         }
         const auto now = clk::now();
         if (l >= 1 && now - last_trim > std::chrono::seconds(10)) {
@@ -879,6 +884,19 @@ extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t
     std::lock_guard<std::mutex> g(g_pool.mu);
     if (!g_pool.on) return false;
     *live = g_pool.live; *high_water = g_pool.hw(); *size = g_pool.size;
+    return true;
+}
+
+// Last step before the run ends out of JIT cache (no app left to close): if the governor's red limit is what
+// refuses code memory (only resident pages), lift it until the governor leaves red. Returns true when lifted
+// now (the caller waits again), false when it was not in effect or already lifted (the pool is really full).
+extern "C" bool purplish_jit_pool_relax(void) {
+    std::lock_guard<std::mutex> g(g_pool.mu);
+    if (!g_pool.on || g_pool.gov_level.load() < 2 || g_pool.live < g_pool.kBootFloor || g_pool.tight_off.load()) return false;
+    g_pool.tight_off.store(true);
+    size_t given = g_pool.given_bytes;
+    fprintf(stderr, "[jit] JIT cache full in red and no app to close: new code may use given-back pages again "
+                    "(%.1f MB) rather than stop iOS\n", given / 1048576.0);
     return true;
 }
 

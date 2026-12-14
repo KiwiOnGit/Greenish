@@ -95,8 +95,8 @@ public:
     // Signals (kern/proc.cpp).
     // Ipc::mu held. `only`: aim at that thread (pthread_kill). `info`: siginfo (default SI_USER from the caller).
     void post_signal(Task& t, int sig, const SigInfoRec* info = nullptr, Thread* only = nullptr);
-    // JIT code pool full (cpu::set_pool_victim): SIGKILL the installed app (/var/mobile/Applications) with the most
-    // translated code, as jetsam would. Never system processes. False: nothing to kill.
+    // JIT code pool full (cpu::set_pool_victim): SIGKILL the app (installed or stock /Applications) with the most
+    // translated code, suspended ones first, as jetsam would. Never system processes or SpringBoard. False: nothing to kill.
     bool kill_for_code_pool(bool suspended_only);
     // Host memory pressure (app backgrounded / memory warning): SIGKILL guest-suspended apps as jetsam would, then
     // post EVFILT_VM pressure to the rest. Returns apps killed. Takes Ipc::mu.

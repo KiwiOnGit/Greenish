@@ -2115,8 +2115,9 @@ void register_bsd_proc(SyscallTable& t) {
 
 bool Kernel::kill_for_code_pool(bool suspended_only) {
     std::lock_guard<std::mutex> lk(ipc.mu);
-    // Only installed (App Store / IPA) apps: system daemons are respawned by launchd and would just fill the
-    // cache again. With none running, the cache is too small for iOS itself: the run ends (out of JIT cache).
+    // Apps only, installed (App Store / IPA) and stock (/Applications/X.app), as jetsam would: system daemons
+    // and SpringBoard are respawned by launchd and would just fill the cache again. With no app running, the
+    // cache is too small for iOS itself: the run ends (out of JIT cache), the last resort.
     // Apps the guest has suspended (SpringBoard's background apps) go first, as jetsam picks them
     // (kern_memorystatus.c), so the app on screen is closed only when no background app is left.
     Task* best = nullptr;
@@ -2125,8 +2126,7 @@ bool Kernel::kill_for_code_pool(bool suspended_only) {
     for (auto& tp : tasks) {
         Task& t = *tp;
         if (t.zombie || t.exiting || t.pid <= 1) continue;
-        // iOS 8: stock apps (/Applications/X.app, relaunched only from the Home screen) may go too, as jetsam would.
-        const bool stock = profile::ios8plus() && t.exe.rfind("/Applications/", 0) == 0;
+        const bool stock = t.exe.rfind("/Applications/", 0) == 0;
         if (!stock && t.exe.find("/var/mobile/Applications/") == std::string::npos &&
             !(profile::ios8plus() && t.exe.find("/Containers/Bundle/Application/") != std::string::npos)) continue;
         const bool susp = t.pid_suspended;
@@ -2135,7 +2135,7 @@ bool Kernel::kill_for_code_pool(bool suspended_only) {
         if (!best || (susp && !best_susp) || (susp == best_susp && n > best_n)) { best = &t; best_n = n; best_susp = susp; }
     }
     if (!best) {
-        if (!suspended_only) fprintf(stderr, "[jit] JIT cache full and no installed app to close\n");
+        if (!suspended_only) fprintf(stderr, "[jit] JIT cache full and no app to close\n");
         return false;
     }
     fprintf(stderr, "[jit] JIT cache full: killing pid %d (%s, %s, %zu KB of translated guest code) to free it\n", best->pid,

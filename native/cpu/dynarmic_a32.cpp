@@ -122,8 +122,10 @@ GuestServiceFn guest_service() { return g_guest_service; }
 extern "C" size_t dynarmic_jit_reclaim(size_t want);
 #ifdef OAKNUT_DUAL_MAP
 extern "C" bool purplish_jit_pool_usage(size_t* live, size_t* high_water, size_t* size);   // cpu/dual_map.cpp
+extern "C" bool purplish_jit_pool_relax(void);                                            // cpu/dual_map.cpp
 #else
 static bool purplish_jit_pool_usage(size_t*, size_t*, size_t*) { return false; }
+static bool purplish_jit_pool_relax() { return false; }
 #endif
 // The pool cannot supply code memory however long we wait (everything left is in use by running code):
 // a logged, controlled end of the run instead of an uncaught bad_alloc.
@@ -144,8 +146,9 @@ void set_pool_victim(PoolVictimFn fn) { g_pool_victim = fn; }
 static std::atomic<std::chrono::steady_clock::rep> g_last_pool_kill{0};
 // Waits for code memory: reclaim idle task spaces, back off. again() returns false once `limit` has
 // passed without code memory (the caller gives up). A zero limit (running thread): after 2 s kill a suspended
-// (background) guest app if there is one, after 30 s any installed app (the kernel picks the biggest), and wait
-// again; only with nothing left to kill does the run end.
+// (background) guest app if there is one, after 30 s any app (the kernel picks the biggest), and wait again; with
+// no app left, lift the governor's red limit (given-back pages may be used) and wait once more; only then does the
+// run end.
 struct CodeMemoryWait {
     std::chrono::steady_clock::time_point since{};
     std::chrono::steady_clock::time_point next_bg_try{};
@@ -171,6 +174,8 @@ struct CodeMemoryWait {
             } else if (g_pool_victim && g_pool_victim(false)) {
                 g_last_pool_kill.store(now.time_since_epoch().count());
                 since = now;
+            } else if (purplish_jit_pool_relax()) {
+                since = now;    // no app left: the governor's red limit is lifted, wait once more
             } else {
                 code_pool_exhausted(what);
             }
