@@ -1,14 +1,18 @@
-// greenish_ui.dylib: Real in-OS iOS 8 SpringBoard tweak for Greenish.
+// greenish_ui.dylib: Real in-OS iOS 8 SpringBoard tweak for Greenish (iPhone 17).
 //
 // Runs INSIDE SpringBoard (arm64) — never drawn by the host before iOS boots!
-// Waits until SpringBoard's UI is live, then creates a native UIWindow overlay with:
-//   - Translucent iOS 11 / iPhone X-style Home Indicator pill at the bottom center.
-//   - Bottom-edge pan gesture:
-//       * Swipe up             -> Home (SBUIController clickedMenuButton) or Unlock on Lock Screen
-//       * Swipe up & hold      -> App Switcher (SBUIController handleMenuDoubleTap)
-//       * Swipe left / right   -> App Switcher
-//   - Top-right swipe-down     -> Control Center (SBControlCenterController presentAnimated:YES)
-//   - Disables iOS 8's bottom-edge Control Center grabber so it never conflicts with Home.
+// Features:
+//   - Iconic iOS 8 Mountain Stars wallpaper injected cleanly into SBWallpaperWindow.
+//   - 100% rounded superellipse app icons (hooks SBIconImageView setIcon:location:animated:,
+//     updateImageAnimated:, didMoveToWindow, plus initial + delayed pass across all windows).
+//   - Dynamic Island & rounded-corner safe status bar (positioned cleanly below the island, inset from corners).
+//   - Native iOS 11 / iPhone X Home Indicator pill & gesture zone at the bottom center:
+//       * Swipe up           -> Home (SBUIController clickedMenuButton) or Unlock on Lock Screen
+//       * Swipe up & hold    -> App Switcher (SBUIController handleMenuDoubleTap)
+//       * Swipe left / right -> App Switcher
+//   - Disables iOS 8's bottom-edge Control Center gesture completely (allowShowTransitionSystemGesture -> NO).
+//   - Top-right swipe-down (below Dynamic Island) -> iOS 8 Control Center.
+//   - Top-left swipe-down (below Dynamic Island)  -> iOS 8 Notification Center.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -59,7 +63,7 @@ static struct {
 static void glog(const char* s) {
     size_t n = 0;
     while (s[n]) n++;
-    int fd = open("/var/mobile/greenish_ui.log", 0x0209 /* O_WRONLY|O_CREAT|O_APPEND */, 0666);
+    int fd = open("/var/mobile/greenish_ui.log", 0x0209, 0666);
     if (fd >= 0) { write(fd, s, n); close(fd); }
 }
 
@@ -78,6 +82,9 @@ static inline void msg1_v_bool(id o, const char* s, BOOL a) {
 }
 static inline void msg1_v_f(id o, const char* s, CGFloat a) {
     ((void (*)(id, SEL, CGFloat))G.msgSend)(o, G.sel_registerName(s), a);
+}
+static inline void msg1_v_int(id o, const char* s, NSInteger a) {
+    ((void (*)(id, SEL, NSInteger))G.msgSend)(o, G.sel_registerName(s), a);
 }
 static inline void msg1_v_rect(id o, const char* s, CGRect r) {
     ((void (*)(id, SEL, CGRect))G.msgSend)(o, G.sel_registerName(s), r);
@@ -104,9 +111,6 @@ static inline id nsstring(const char* s) {
     id cls = (id)G.objc_getClass("NSString");
     return ((id (*)(id, SEL, const char*))G.msgSend)(cls, G.sel_registerName("stringWithUTF8String:"), s);
 }
-static inline void msg1_v_int(id o, const char* s, NSInteger a) {
-    ((void (*)(id, SEL, NSInteger))G.msgSend)(o, G.sel_registerName(s), a);
-}
 static inline id color_rgba(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     id cls = (id)G.objc_getClass("UIColor");
     return ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))G.msgSend)(
@@ -117,7 +121,6 @@ static inline id color_rgba(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 static int g_allow_cc = 0;
 
 static void sb_go_home(void) {
-    // If on Lock Screen, unlock; otherwise press Home (SBUIController clickedMenuButton).
     Class lsCls = G.objc_getClass("SBLockScreenManager");
     if (lsCls) {
         id ls = msg0((id)lsCls, "sharedInstanceIfExists");
@@ -158,15 +161,28 @@ static void sb_toggle_control_center(void) {
     g_allow_cc = 0;
 }
 
+static void sb_toggle_notification_center(void) {
+    Class ncCls = G.objc_getClass("SBNotificationCenterController");
+    if (!ncCls) return;
+    id nc = msg0((id)ncCls, "sharedInstanceIfExists");
+    if (!nc) nc = msg0((id)ncCls, "sharedInstance");
+    if (!nc) return;
+    if (msg0_bool(nc, "isVisible")) {
+        msg1_v_bool(nc, "dismissAnimated:", YES);
+    } else {
+        msg1_v_bool(nc, "presentAnimated:", YES);
+    }
+}
+
+// ---- Rounded App Icons (SBIconImageView) ----
 static void round_icon_view(id v) {
     if (!v) return;
     CGRect b = msg0_rect(v, "bounds");
-    if (b.size.width >= 30.0) {
-        id layer = msg0(v, "layer");
-        if (layer) {
-            msg1_v_f(layer, "setCornerRadius:", b.size.width * 0.225);
-            msg1_v_bool(layer, "setMasksToBounds:", YES);
-        }
+    CGFloat w = b.size.width >= 24.0 ? b.size.width : 60.0;
+    id layer = msg0(v, "layer");
+    if (layer) {
+        msg1_v_f(layer, "setCornerRadius:", w * 0.225);
+        msg1_v_bool(layer, "setMasksToBounds:", YES);
     }
 }
 
@@ -185,29 +201,78 @@ static void round_existing_icons(id view, Class iconImgCls) {
     }
 }
 
-// ---- Hook SBIconImageView for crisp rounded iOS 8 icons at @3x ----
+static void (*orig_icon_setIcon)(id, SEL, id, int, BOOL);
+static void hooked_icon_setIcon(id self, SEL cmd, id icon, int loc, BOOL anim) {
+    if (orig_icon_setIcon) orig_icon_setIcon(self, cmd, icon, loc, anim);
+    round_icon_view(self);
+}
+
+static void (*orig_icon_updateImg)(id, SEL, BOOL);
+static void hooked_icon_updateImg(id self, SEL cmd, BOOL anim) {
+    if (orig_icon_updateImg) orig_icon_updateImg(self, cmd, anim);
+    round_icon_view(self);
+}
+
+static void (*orig_icon_didMove)(id, SEL);
+static void hooked_icon_didMove(id self, SEL cmd) {
+    if (orig_icon_didMove) orig_icon_didMove(self, cmd);
+    round_icon_view(self);
+}
+
 static void (*orig_icon_layout)(id, SEL);
 static void hooked_icon_layout(id self, SEL cmd) {
     if (orig_icon_layout) orig_icon_layout(self, cmd);
     round_icon_view(self);
 }
 
-// ---- Hook SBControlCenterController to disable bottom-edge Control Center conflict ----
+// ---- Dynamic Island & rounded-corner safe status bar ----
+static void (*orig_sb_fg_setFrame)(id, SEL, CGRect);
+static void hooked_sb_fg_setFrame(id self, SEL cmd, CGRect frame) {
+    if (frame.size.width >= 370.0 && frame.origin.x < 10.0) {
+        CGFloat pad = 20.0;
+        frame.origin.x += pad;
+        frame.size.width -= pad * 2.0;
+    }
+    if (orig_sb_fg_setFrame) orig_sb_fg_setFrame(self, cmd, frame);
+}
+
+static void (*orig_sb_win_setFrame)(id, SEL, CGRect);
+static void hooked_sb_win_setFrame(id self, SEL cmd, CGRect frame) {
+    if (frame.size.height > 750.0 && frame.origin.y < 10.0) {
+        frame.origin.y = 46.0;
+    }
+    if (orig_sb_win_setFrame) orig_sb_win_setFrame(self, cmd, frame);
+}
+
+// ---- Disable iOS 8 bottom-edge Control Center gesture completely ----
+static BOOL (*orig_cc_allowSysGesture)(id, SEL);
+static BOOL hooked_cc_allowSysGesture(id self, SEL cmd) {
+    if (g_allow_cc && orig_cc_allowSysGesture) return orig_cc_allowSysGesture(self, cmd);
+    return NO;
+}
+
+static BOOL (*orig_cc_allowSysGesture2)(id, SEL);
+static BOOL hooked_cc_allowSysGesture2(id self, SEL cmd) {
+    if (g_allow_cc && orig_cc_allowSysGesture2) return orig_cc_allowSysGesture2(self, cmd);
+    return NO;
+}
+
+static void (*orig_cc_beginPres)(id, SEL, CGPoint);
+static void hooked_cc_beginPres(id self, SEL cmd, CGPoint loc) {
+    if (!g_allow_cc) return;
+    if (orig_cc_beginPres) orig_cc_beginPres(self, cmd, loc);
+}
+
 static BOOL (*orig_shouldShowGrabber)(id, SEL);
 static BOOL hooked_shouldShowGrabber(id self, SEL cmd) {
     (void)self; (void)cmd;
     return NO;
 }
 
-static void (*orig_cc_beginTransition)(id, SEL, CGPoint, CGPoint);
-static void hooked_cc_beginTransition(id self, SEL cmd, CGPoint loc, CGPoint vel) {
-    if (!g_allow_cc && loc.y > 400.0) return;
-    if (orig_cc_beginTransition) orig_cc_beginTransition(self, cmd, loc, vel);
-}
-
 // ---- Native UIWindow + Home Indicator pill + Pan Gesture handlers ----
 static id g_homeWindow = NULL;
 static id g_ccWindow = NULL;
+static id g_ncWindow = NULL;
 static id g_wallWindow = NULL;
 static id g_pillView = NULL;
 static id g_handler = NULL;
@@ -225,7 +290,7 @@ static void hold_timer_fired(void* ctx) {
 
 static void on_home_pan(id self, SEL cmd, id gr) {
     (void)self; (void)cmd;
-    NSInteger state = msg0_int(gr, "state"); // 1=Began, 2=Changed, 3=Ended, 4=Cancelled
+    NSInteger state = msg0_int(gr, "state");
     CGPoint tr = msg1_pt_id(gr, "translationInView:", g_homeWindow);
     CGPoint vel = msg1_pt_id(gr, "velocityInView:", g_homeWindow);
 
@@ -233,7 +298,6 @@ static void on_home_pan(id self, SEL cmd, id gr) {
         g_holdFired = 0;
         g_holdSeq++;
     } else if (state == 2) {
-        // Rubber-band pill movement
         if (g_pillView) {
             CGRect f = g_pillRestFrame;
             CGFloat dx = tr.x * 0.25;
@@ -246,7 +310,6 @@ static void on_home_pan(id self, SEL cmd, id gr) {
             f.origin.y += dy;
             msg1_v_rect(g_pillView, "setFrame:", f);
         }
-        // Swipe up & hold -> App Switcher
         if (!g_holdFired && tr.y < -36.0 && tr.x > -45.0 && tr.x < 45.0 && vel.y > -120.0 && vel.y < 120.0) {
             uint64_t seq = ++g_holdSeq;
             if (G.dispatch_after_f && G.dispatch_time && G.main_q) {
@@ -259,7 +322,7 @@ static void on_home_pan(id self, SEL cmd, id gr) {
         g_holdSeq++;
         if (g_pillView) msg1_v_rect(g_pillView, "setFrame:", g_pillRestFrame);
         if (state == 3 && !g_holdFired) {
-            if (tr.y < -30.0 || vel.y < -300.0) {
+            if (tr.y < -28.0 || vel.y < -280.0) {
                 sb_go_home();
             } else if ((tr.x > 48.0 || tr.x < -48.0) && tr.y > -35.0 && tr.y < 35.0) {
                 sb_app_switcher();
@@ -276,12 +339,49 @@ static void on_cc_pan(id self, SEL cmd, id gr) {
     CGPoint tr = msg1_pt_id(gr, "translationInView:", g_ccWindow);
     if (state == 1) {
         g_ccFired = 0;
-    } else if (state == 2 && !g_ccFired && tr.y > 28.0 && tr.x > -50.0 && tr.x < 50.0) {
+    } else if (state == 2 && !g_ccFired && tr.y > 26.0 && tr.x > -50.0 && tr.x < 50.0) {
         g_ccFired = 1;
         sb_toggle_control_center();
     } else if (state == 3 || state == 4) {
         g_ccFired = 0;
     }
+}
+
+static int g_ncFired = 0;
+static void on_nc_pan(id self, SEL cmd, id gr) {
+    (void)self; (void)cmd;
+    NSInteger state = msg0_int(gr, "state");
+    CGPoint tr = msg1_pt_id(gr, "translationInView:", g_ncWindow);
+    if (state == 1) {
+        g_ncFired = 0;
+    } else if (state == 2 && !g_ncFired && tr.y > 26.0 && tr.x > -50.0 && tr.x < 50.0) {
+        g_ncFired = 1;
+        sb_toggle_notification_center();
+    } else if (state == 3 || state == 4) {
+        g_ncFired = 0;
+    }
+}
+
+static void sweep_all_icons_on_main(void* ctx) {
+    (void)ctx;
+    Class appCls = G.objc_getClass("UIApplication");
+    Class iconImgCls = G.objc_getClass("SBIconImageView");
+    if (!appCls || !iconImgCls) return;
+    id app = msg0((id)appCls, "sharedApplication");
+    id wins = app ? msg0(app, "windows") : NULL;
+    NSUInteger cnt = wins ? (NSUInteger)msg0_int(wins, "count") : 0;
+    for (NSUInteger i = 0; i < cnt; i++) {
+        id w = ((id (*)(id, SEL, NSUInteger))G.msgSend)(wins, G.sel_registerName("objectAtIndex:"), i);
+        round_existing_icons(w, iconImgCls);
+    }
+}
+
+static void hook_m(Class cls, const char* sel, IMP repl, IMP* origOut) {
+    if (!cls) return;
+    Method m = G.class_getInstanceMethod(cls, G.sel_registerName(sel));
+    if (!m) return;
+    IMP old = G.method_setImplementation(m, repl);
+    if (origOut) *origOut = old;
 }
 
 static void setup_gesture_bar_on_main(void* ctx) {
@@ -302,33 +402,49 @@ static void setup_gesture_bar_on_main(void* ctx) {
     CGFloat H = bounds.size.height;
     if (W < 200.0 || H < 400.0) return;
 
-    // Hook SBControlCenterController + SBDockIconListView now that SpringBoard is fully initialized
+    // 1. Disable iOS 8 bottom-edge Control Center completely
     Class ccCls = G.objc_getClass("SBControlCenterController");
-    if (ccCls) {
-        Method m1 = G.class_getInstanceMethod(ccCls, G.sel_registerName("_shouldShowGrabberOnFirstSwipe"));
-        if (m1) orig_shouldShowGrabber = (BOOL (*)(id, SEL))G.method_setImplementation(m1, (IMP)hooked_shouldShowGrabber);
-        Method m2 = G.class_getInstanceMethod(ccCls, G.sel_registerName("beginTransitionWithTouchLocation:velocity:"));
-        if (m2) orig_cc_beginTransition = (void (*)(id, SEL, CGPoint, CGPoint))G.method_setImplementation(m2, (IMP)hooked_cc_beginTransition);
-    }
+    hook_m(ccCls, "allowShowTransitionSystemGesture", (IMP)hooked_cc_allowSysGesture, (IMP*)&orig_cc_allowSysGesture);
+    hook_m(ccCls, "_allowShowTransitionSystemGesture", (IMP)hooked_cc_allowSysGesture2, (IMP*)&orig_cc_allowSysGesture2);
+    hook_m(ccCls, "beginPresentationWithTouchLocation:", (IMP)hooked_cc_beginPres, (IMP*)&orig_cc_beginPres);
+    hook_m(ccCls, "_shouldShowGrabberOnFirstSwipe", (IMP)hooked_shouldShowGrabber, (IMP*)&orig_shouldShowGrabber);
+
+    // 2. Round 100% of app icons (all SBIconImageView lifecycle methods + immediate & delayed sweeps)
     Class iconImgCls = G.objc_getClass("SBIconImageView");
-    if (iconImgCls) {
-        Method mi = G.class_getInstanceMethod(iconImgCls, G.sel_registerName("layoutSubviews"));
-        if (mi) orig_icon_layout = (void (*)(id, SEL))G.method_setImplementation(mi, (IMP)hooked_icon_layout);
+    hook_m(iconImgCls, "setIcon:location:animated:", (IMP)hooked_icon_setIcon, (IMP*)&orig_icon_setIcon);
+    hook_m(iconImgCls, "updateImageAnimated:", (IMP)hooked_icon_updateImg, (IMP*)&orig_icon_updateImg);
+    hook_m(iconImgCls, "didMoveToWindow", (IMP)hooked_icon_didMove, (IMP*)&orig_icon_didMove);
+    hook_m(iconImgCls, "layoutSubviews", (IMP)hooked_icon_layout, (IMP*)&orig_icon_layout);
+
+    // 3. Dynamic Island & corner-safe status bar
+    hook_m(G.objc_getClass("UIStatusBarForegroundView"), "setFrame:", (IMP)hooked_sb_fg_setFrame, (IMP*)&orig_sb_fg_setFrame);
+    hook_m(G.objc_getClass("UIStatusBarWindow"), "setFrame:", (IMP)hooked_sb_win_setFrame, (IMP*)&orig_sb_win_setFrame);
+
+    // Reposition existing UIStatusBarWindow below Dynamic Island immediately
+    Class appCls2 = G.objc_getClass("UIApplication");
+    if (appCls2) {
+        id app = msg0((id)appCls2, "sharedApplication");
+        id wins = app ? msg0(app, "windows") : NULL;
+        NSUInteger cnt = wins ? (NSUInteger)msg0_int(wins, "count") : 0;
+        for (NSUInteger i = 0; i < cnt; i++) {
+            id w = ((id (*)(id, SEL, NSUInteger))G.msgSend)(wins, G.sel_registerName("objectAtIndex:"), i);
+            if (!w || !G.object_getClassName) continue;
+            const char* cn = G.object_getClassName(w);
+            if (cn && strcmp(cn, "UIStatusBarWindow") == 0 && H > 750.0) {
+                CGRect wf = msg0_rect(w, "frame");
+                wf.origin.y = 46.0;
+                msg1_v_rect(w, "setFrame:", wf);
+            }
+        }
     }
 
-    // 0. Iconic iOS 8 Wallpaper (100.MountainStars@2x~iphone.png) directly inside SBWallpaperWindow
+    // 4. Iconic iOS 8 Wallpaper (100.MountainStars@2x~iphone.png) inside SBWallpaperWindow
     Class imgCls = G.objc_getClass("UIImage");
     Class imgViewCls = G.objc_getClass("UIImageView");
-    Class appCls2 = G.objc_getClass("UIApplication");
     if (imgCls && imgViewCls && appCls2) {
         id app = msg0((id)appCls2, "sharedApplication");
         id wins = app ? msg0(app, "windows") : NULL;
         NSUInteger cnt = wins ? (NSUInteger)msg0_int(wins, "count") : 0;
-        // Round all already-created app icons on the Home Screen and Dock
-        for (NSUInteger i = 0; i < cnt; i++) {
-            id w = ((id (*)(id, SEL, NSUInteger))G.msgSend)(wins, G.sel_registerName("objectAtIndex:"), i);
-            round_existing_icons(w, iconImgCls);
-        }
         id wpImg = msg1_id((id)imgCls, "imageWithContentsOfFile:",
                            nsstring("/Library/Wallpaper/iPhone/100.MountainStars@2x~iphone.png"));
         if (wpImg) {
@@ -359,18 +475,26 @@ static void setup_gesture_bar_on_main(void* ctx) {
         }
     }
 
-    // Create target handler class for gesture recognizers
+    // Immediate + delayed icon rounding sweeps
+    sweep_all_icons_on_main(NULL);
+    if (G.dispatch_after_f && G.dispatch_time && G.main_q) {
+        G.dispatch_after_f(G.dispatch_time(0, 2000000000LL), G.main_q, NULL, sweep_all_icons_on_main);
+        G.dispatch_after_f(G.dispatch_time(0, 5000000000LL), G.main_q, NULL, sweep_all_icons_on_main);
+    }
+
+    // 5. Gesture handler target
     Class hCls = G.objc_allocateClassPair(nsObjCls, "GreenishGestureHandler", 0);
     if (hCls) {
         G.class_addMethod(hCls, G.sel_registerName("handleHomePan:"), (IMP)on_home_pan, "v@:@");
         G.class_addMethod(hCls, G.sel_registerName("handleCCPan:"), (IMP)on_cc_pan, "v@:@");
+        G.class_addMethod(hCls, G.sel_registerName("handleNCPan:"), (IMP)on_nc_pan, "v@:@");
         G.objc_registerClassPair(hCls);
         g_handler = msg0(msg0((id)hCls, "alloc"), "init");
     }
     if (!g_handler) return;
 
-    // 1. Bottom Home Indicator window (only covers bottom 30pt strip, never blocks taps above it!)
-    CGFloat barZoneH = 30.0;
+    // 6. Bottom Home Indicator window (bottom 38pt, pill cleanly above bottom corners)
+    CGFloat barZoneH = 38.0;
     CGRect homeWinRect = {{0.0, H - barZoneH}, {W, barZoneH}};
     g_homeWindow = msg1_rect(msg0((id)winCls, "alloc"), "initWithFrame:", homeWinRect);
     msg1_v_f(g_homeWindow, "setWindowLevel:", 2050.0);
@@ -382,9 +506,9 @@ static void setup_gesture_bar_on_main(void* ctx) {
     if (pillW < 110.0) pillW = 110.0;
     if (pillW > 148.0) pillW = 148.0;
     CGFloat pillH = 5.0;
-    g_pillRestFrame = (CGRect){{(W - pillW) * 0.5, barZoneH - pillH - 4.0}, {pillW, pillH}};
+    g_pillRestFrame = (CGRect){{(W - pillW) * 0.5, barZoneH - pillH - 9.0}, {pillW, pillH}};
     g_pillView = msg1_rect(msg0((id)viewCls, "alloc"), "initWithFrame:", g_pillRestFrame);
-    msg1_v_id(g_pillView, "setBackgroundColor:", color_rgba(1.0, 1.0, 1.0, 0.85));
+    msg1_v_id(g_pillView, "setBackgroundColor:", color_rgba(1.0, 1.0, 1.0, 0.88));
     id layer = msg0(g_pillView, "layer");
     if (layer) {
         msg1_v_f(layer, "setCornerRadius:", pillH * 0.5);
@@ -402,26 +526,37 @@ static void setup_gesture_bar_on_main(void* ctx) {
                              g_handler, G.sel_registerName("handleHomePan:"));
     msg1_v_id(g_homeWindow, "addGestureRecognizer:", homePan);
 
-    // 2. Top-right Control Center swipe-down zone (top 36pt, right 35% of screen)
-    CGFloat ccW = W * 0.35;
-    CGFloat ccH = 36.0;
-    CGRect ccWinRect = {{W - ccW, 0.0}, {ccW, ccH}};
+    // 7. Top-right Control Center swipe-down zone (below Dynamic Island: y = 44..94pt)
+    CGFloat topY = H > 750.0 ? 44.0 : 0.0;
+    CGFloat zoneH = 50.0;
+    CGFloat ccW = W * 0.42;
+    CGRect ccWinRect = {{W - ccW, topY}, {ccW, zoneH}};
     g_ccWindow = msg1_rect(msg0((id)winCls, "alloc"), "initWithFrame:", ccWinRect);
     msg1_v_f(g_ccWindow, "setWindowLevel:", 2050.0);
     msg1_v_id(g_ccWindow, "setBackgroundColor:", color_rgba(0.0, 0.0, 0.0, 0.0));
     msg1_v_bool(g_ccWindow, "setOpaque:", NO);
     msg1_v_bool(g_ccWindow, "setHidden:", NO);
-
     id ccPan = msg2_id_sel(msg0((id)panCls, "alloc"), "initWithTarget:action:",
                            g_handler, G.sel_registerName("handleCCPan:"));
     msg1_v_id(g_ccWindow, "addGestureRecognizer:", ccPan);
 
-    glog("[greenish_ui] native iOS 8 gesture bar installed inside SpringBoard!\n");
+    // 8. Top-left Notification Center swipe-down zone (below Dynamic Island: y = 44..94pt)
+    CGFloat ncW = W * 0.45;
+    CGRect ncWinRect = {{0.0, topY}, {ncW, zoneH}};
+    g_ncWindow = msg1_rect(msg0((id)winCls, "alloc"), "initWithFrame:", ncWinRect);
+    msg1_v_f(g_ncWindow, "setWindowLevel:", 2050.0);
+    msg1_v_id(g_ncWindow, "setBackgroundColor:", color_rgba(0.0, 0.0, 0.0, 0.0));
+    msg1_v_bool(g_ncWindow, "setOpaque:", NO);
+    msg1_v_bool(g_ncWindow, "setHidden:", NO);
+    id ncPan = msg2_id_sel(msg0((id)panCls, "alloc"), "initWithTarget:action:",
+                           g_handler, G.sel_registerName("handleNCPan:"));
+    msg1_v_id(g_ncWindow, "addGestureRecognizer:", ncPan);
+
+    glog("[greenish_ui] native iOS 8 gesture bar + rounded icons + Dynamic Island safe zones installed!\n");
 }
 
 static void* init_thread(void* arg) {
     (void)arg;
-    // Wait until SpringBoard's UIApplication & keyWindow are actually live (after Apple logo finishes!).
     void* objc = dlopen("/usr/lib/libobjc.A.dylib", 1);
     void* sys = dlopen("/usr/lib/libSystem.B.dylib", 1);
     if (!objc || !sys) return NULL;
@@ -442,9 +577,8 @@ static void* init_thread(void* arg) {
 
     if (!G.objc_getClass || !G.msgSend || !G.dispatch_async_f || !G.main_q) return NULL;
 
-    // Poll until UIApplication.sharedApplication and SBUIController exist (SpringBoard finished booting)
     for (int i = 0; i < 120; i++) {
-        usleep(500000); // 0.5s
+        usleep(500000);
         Class appCls = G.objc_getClass("UIApplication");
         Class sbuiCls = G.objc_getClass("SBUIController");
         if (appCls && sbuiCls) {

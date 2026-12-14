@@ -100,11 +100,19 @@ final class DeviceBackend: EmulatorBackend {
 final class PortraitHostingController: UIHostingController<AnyView> {
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { foldable ? .allButUpsideDown : .portrait }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
-    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { [.bottom, .top] }
-    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    // IMPORTANT: prefersHomeIndicatorAutoHidden MUST be false for UIKit to honor
+    // preferredScreenEdgesDeferringSystemGestures (.all = require 2 swipes to exit or open host CC/NC).
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+    override var prefersHomeIndicatorAutoHidden: Bool { false }
     override var prefersStatusBarHidden: Bool { true }
     @available(iOS 26.0, *)
     override var prefersInterfaceOrientationLocked: Bool { !foldable || pinned }   // iPadOS 26+: lock while full screen
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        setNeedsStatusBarAppearanceUpdate()
+    }
 
     private var foldable = false
     private var hingeOpen = false

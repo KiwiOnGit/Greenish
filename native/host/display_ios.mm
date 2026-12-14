@@ -67,6 +67,7 @@ public:
     std::vector<uint32_t> frame;
     std::atomic<uint64_t> frames{0}, shown{0};
     std::atomic<bool> lit{false};   // a frame with any visible pixel has been presented (boot logo comes off)
+    std::atomic<bool> screenBlack{false};  // true when guest screen is asleep/idle (enables Tap-to-Wake)
     std::atomic<bool> updatePending{false};
 
     DisplayImpl(int ww, int hh, DisplayCallbacks c, bool hl)
@@ -108,6 +109,15 @@ public:
             if (!lit.load(std::memory_order_relaxed))
                 for (uint32_t p : frame)
                     if (p & 0x00f0f0f0u) { lit.store(true, std::memory_order_relaxed); break; }
+            // Fast sparse check (64 pixels) to detect when iOS 8 goes idle/black so Tap-to-Wake can wake it.
+            if (lit.load(std::memory_order_relaxed)) {
+                bool anyLit = false;
+                size_t step = std::max<size_t>(1, frame.size() / 64);
+                for (size_t i = 0; i < frame.size(); i += step) {
+                    if (frame[i] & 0x00f0f0f0u) { anyLit = true; break; }
+                }
+                screenBlack.store(!anyLit, std::memory_order_relaxed);
+            }
             if (perf::on) frameSerial = perf::pace_current();   // [pace]: game frame in this copy
         }
         if (perf::on) perf::present_copied_slow(perf::now_ns() - t0);
@@ -169,6 +179,14 @@ public:
     // View points -> screen pixels through the aspect-fit letterbox. Each UITouch object lives for the whole
     // touch, so its pointer is the finger's stable id.
     void touches(NSSet<UITouch*>* set, TouchPhase ph) {
+        // Tap-to-Wake: if iOS 8 went idle/black, a tap wakes it by sending a Home button press.
+        if (ph == TouchPhase::Began && screenBlack.load(std::memory_order_relaxed) && cb.button) {
+            cb.button(Button::HomePress, true);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(65 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (cb.button) cb.button(Button::HomePress, false);
+            });
+            return;
+        }
         CGRect b = g_view.bounds;
         double s = std::min(b.size.width / w, b.size.height / h);
         double ox = (b.size.width - w * s) / 2, oy = (b.size.height - h * s) / 2;
