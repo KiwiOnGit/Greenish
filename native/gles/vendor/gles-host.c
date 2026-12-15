@@ -7684,8 +7684,21 @@ static void gles_link_program(GLuint program)
  * on the undefined name, so GL_ES is spelled ES_GL_ES, which is defined. The
  * Glitch engine's shaders (N.O.V.A. 3) open with `#if GL_ES && ...`; without
  * this they failed to compile and the game's menu buttons never drew. */
-static char *gles_es2_glsl(const char *src)
+#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+static char *gles_rx_replace(char *cur, const char *pat, const char *rep)
 {
+    GRegex *rx = g_regex_new(pat, G_REGEX_MULTILINE, 0, NULL);
+    if (!rx) return cur;
+    char *next = g_regex_replace(rx, cur, -1, 0, rep, 0, NULL);
+    g_regex_unref(rx);
+    if (next) { g_free(cur); return next; }
+    return cur;
+}
+#endif
+
+static char *gles_es2_glsl(const char *src, GLint shader_type)
+{
+    bool es3 = strstr(src, "#version 300 es") != NULL;
     /* The extension permits redeclaring the built-in for precision. Some
      * shader generators emit that declaration even without any clip output.
      * Remove only a declaration that is otherwise unused; real clipping must
@@ -7694,6 +7707,26 @@ static char *gles_es2_glsl(const char *src)
     g_autofree char *without_clip = g_regex_replace_literal(clip_decl, src, -1, 0, "", 0, NULL);
     g_regex_unref(clip_decl);
     if (!strstr(without_clip, "gl_ClipDistance")) src = without_clip;
+#if !defined(GLES_HOST_EAGL) && !defined(GLES_HOST_ANGLE)
+    g_autofree char *es3_downgraded = NULL;
+    if (es3) {
+        /* Downgrade common GLSL ES 3.00 syntax to GLSL 1.20 for macOS desktop GL 2.1. */
+        char *cur = g_strdup(src);
+        if (shader_type == GL_VERTEX_SHADER) {
+            cur = gles_rx_replace(cur, "^[ \\t]*layout[ \\t]*\\([^)]*\\)[ \\t]*in[ \\t]+", "attribute ");
+            cur = gles_rx_replace(cur, "^[ \\t]*in[ \\t]+", "attribute ");
+            cur = gles_rx_replace(cur, "^[ \\t]*out[ \\t]+", "varying ");
+        } else {
+            cur = gles_rx_replace(cur, "^[ \\t]*in[ \\t]+", "varying ");
+            cur = gles_rx_replace(cur, "^[ \\t]*(?:layout[ \\t]*\\([^)]*\\)[ \\t]*)?out[ \\t]+(?:(?:lowp|mediump|highp)[ \\t]+)?vec4[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]*;", "#define \\1 gl_FragColor");
+        }
+        cur = gles_rx_replace(cur, "\\btexture[ \\t]*\\(", "texture2D(");
+        es3_downgraded = cur;
+        src = es3_downgraded;
+    }
+#else
+    (void)es3; (void)shader_type;
+#endif
     GString *out = g_string_new("#version 120\n"
                                 "#define lowp\n#define mediump\n#define highp\n#define ES_GL_ES 1\n");
     GString *es = g_string_new(NULL);
@@ -8691,9 +8724,10 @@ static bool gles_es2_call(CPUState *cpu, uint32_t slot, uint32_t argc,
 #ifdef GLES_HOST_ANGLE
         glsl = gles_es2_highp(fetched);         /* an ES host compiles ES GLSL as it is, at highp */
 #else
-        glsl = gles_es2_glsl(fetched);
+        GLint shader_type = 0;
+        glGetShaderiv(a[0], GL_SHADER_TYPE, &shader_type);
+        glsl = gles_es2_glsl(fetched, shader_type);
 #if !defined(GLES_HOST_EAGL)
-        GLint shader_type; glGetShaderiv(a[0], GL_SHADER_TYPE, &shader_type);
         if (shader_type == GL_VERTEX_SHADER) {
             char *clipped = gles_clip_vertex_glsl(glsl); g_free(glsl); glsl = clipped;
         }

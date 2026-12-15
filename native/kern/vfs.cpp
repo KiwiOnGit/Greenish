@@ -375,7 +375,7 @@ unsigned Vfs::guest_dev(const std::string& n) const {
     // iPhone OS 1.x libc getfsent builds the root fstab entry with devname(stat("/").st_dev, S_IFBLK), so it needs
     // that match (else fs_spec is NULL: fsck -p and mount -a fail and launchd drops to single user). Only for iOS 1
     // for now; the other profiles keep the host st_dev until they are A/B-checked with it.
-    if (profile::os().version[0] == '1') return makedev(14, data ? 2 : 1);
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') return makedev(14, data ? 2 : 1);
     struct stat st;
     if (data) {
         if (!data_dev) data_dev = stat(overlay.empty() ? "/" : overlay.c_str(), &st) == 0 ? (unsigned)st.st_dev : 2;

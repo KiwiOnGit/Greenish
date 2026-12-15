@@ -32,6 +32,7 @@
 
 #include "cpu/dynarmic_a32.h"
 #include "gfx/gfx.h"
+#include "metal/metal_host.h"
 #include "bio/mesa.h"
 #include "hid/hid.h"
 #include "host/display.h"
@@ -521,7 +522,7 @@ int main(int argc, char** argv) {
     if (!overlay.empty() && chdir(overlay.c_str()) < 0) perror("chdir overlay");
     signal(SIGPIPE, SIG_IGN);
     struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) { rl.rlim_cur = std::min<rlim_t>(rl.rlim_max, 10240); setrlimit(RLIMIT_NOFILE, &rl); }
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) { rl.rlim_cur = std::min<rlim_t>(rl.rlim_max, 49152); setrlimit(RLIMIT_NOFILE, &rl); }
 
     // Host-written overlay state. Runs again before a warm reboot boots (the host app may have erased the overlay).
     auto seed_overlay_dir = [&] {
@@ -727,6 +728,29 @@ int main(int argc, char** argv) {
         };
         gfxDev = std::make_shared<gfx::Gfx>(gc);
         gfx::registerUserClients(gfxDev);
+        if (gl && atoi(profile::os().version) >= 13) {
+            metal::init(gfxDev);
+            cpu::set_metal_service(&metal::dispatch);
+            kern::iokit::register_service(
+                "AGXAccelerator", {"AGXAccelerator", "IOAcceleratorES", "IOAccelerator"},
+                "<dict>"
+                "<key>IOClass</key><string>AGXAccelerator</string>"
+                "<key>MetalPluginName</key><string>GreenishMetal</string>"
+                "<key>MetalPluginClassName</key><string>GreenishMTLDevice</string>"
+                "<key>IOGLESBundleName</key><string>AppleMetalGLRenderer</string>"
+                "<key>IOGLESMetalBundleName</key><string>AppleMetalGLRenderer</string>"
+                "<key>IOGLESDefaultUseMetal</key><true/>"
+                "</dict>");
+        }
+        if (atoi(profile::os().version) >= 13) {
+            // libMobileGestalt's syscfg query (used by SpringBoardFoundation defaultWallpaperDictionary)
+            // blocks on IOServiceAddMatchingNotification("IOServiceMatched", "AppleDiagnosticDataAccessReadOnly")
+            // if this service is absent.
+            kern::iokit::register_service(
+                "AppleDiagnosticDataAccessReadOnly",
+                {"AppleDiagnosticDataAccessReadOnly", "AppleDiagnosticDataAccess"},
+                "<dict><key>IOClass</key><string>AppleDiagnosticDataAccessReadOnly</string></dict>");
+        }
     }
     media::registerUserClients(gfxDev);
     media::registerCamera(gfxDev);
@@ -759,6 +783,15 @@ int main(int argc, char** argv) {
     if (profile::dev().abm_baseband && atoi(profile::os().version) >= 7) {
         kern::iokit::register_service("AppleBaseband", {"AppleBaseband"}, "<dict></dict>");
         kern::iokit::register_service("AppleIPAppender", {"AppleIPAppender"}, "<dict></dict>");
+    }
+    if (atoi(profile::os().version) >= 13) {
+        // APFS volumes expected by iOS 13 fsck / mount / storage daemons (roles match /filesystems/fstab).
+        kern::iokit::register_service("System", {"AppleAPFSVolume", "IOMedia"},
+            "<dict><key>BSD Name</key><string>disk0s1s1</string><key>Role</key><array><string>System</string></array>"
+            "<key>UUID</key><string>11111111-1111-1111-1111-111111111111</string></dict>");
+        kern::iokit::register_service("Data", {"AppleAPFSVolume", "IOMedia"},
+            "<dict><key>BSD Name</key><string>disk0s1s2</string><key>Role</key><array><string>Data</string></array>"
+            "<key>UUID</key><string>22222222-2222-2222-2222-222222222222</string></dict>");
     }
 
     mem::GuestMem m;

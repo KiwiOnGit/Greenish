@@ -118,6 +118,10 @@ static GuestServiceFn g_guest_service = nullptr;
 void set_guest_service(GuestServiceFn fn) { g_guest_service = fn; }
 GuestServiceFn guest_service() { return g_guest_service; }
 
+static GuestServiceFn g_metal_service = nullptr;
+void set_metal_service(GuestServiceFn fn) { g_metal_service = fn; }
+GuestServiceFn metal_service() { return g_metal_service; }
+
 // JIT code pool pressure (dynarmic address_space.cpp; the pool is cpu/dual_map.cpp).
 extern "C" size_t dynarmic_jit_reclaim(size_t want);
 #ifdef OAKNUT_DUAL_MAP

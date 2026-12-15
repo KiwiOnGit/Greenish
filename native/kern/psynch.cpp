@@ -32,7 +32,7 @@ using Clock = std::chrono::steady_clock;
 // MUTEX_ASSERT_HELD and aborted.)
 bool g_mx_trace = getenv("IOSUSER_PSYNCH_TRACE") != nullptr;
 struct Mtx { int waiting = 0, grants = 0, pre = 0; };
-std::map<std::pair<Task*, uint32_t>, Mtx> g_mtxs;
+std::map<std::pair<Task*, uint64_t>, Mtx> g_mtxs;
 
 int outstanding(uint32_t lgen, uint32_t ugen) {
     int32_t d = (int32_t)((lgen & ~0xffu) - (ugen & ~0xffu)) >> 8;
@@ -40,35 +40,40 @@ int outstanding(uint32_t lgen, uint32_t ugen) {
 }
 
 // Ipc::mu held. mgen/ugen: the lock word after the unlock (L, U).
-void mutex_grant(Kernel& k, Task& t, uint32_t addr, uint32_t mgen, uint32_t ugen) {
+void mutex_grant(Kernel& k, Task& t, uint64_t addr, uint32_t mgen, uint32_t ugen) {
     Mtx& m = g_mtxs[{&t, addr}];
     if (m.waiting - m.grants > 0) { m.grants++; k.ipc.cv.notify_key(&m); return; }
-    if (m.pre < outstanding(mgen, ugen)) m.pre++;
+    int lim = outstanding(mgen, ugen);
+    if (m.pre < lim) m.pre++;
 }
 
 // psynch_mutexwait(mutex, mgen, ugen, tid_lo, tid_hi, flags). Returns the mutex granted; -1 (EINTR)
 // makes libpthread call again.
 Ret sys_psynch_mutexwait(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
+    uint64_t addr = t.mem->is64 ? k.cpu().xreg(0) : a[0];
     std::unique_lock<std::mutex> lk(k.ipc.mu);
-    Mtx& m = g_mtxs[{&t, a[0]}];
-    if (g_mx_trace) fprintf(stderr, "[mx] wait p%d t%llu lock=%x mgen=%x ugen=%x tid=%x pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], m.pre);
+    Mtx& m = g_mtxs[{&t, addr}];
+    if (g_mx_trace) fprintf(stderr, "[mx] wait p%d t%llu lock=%llx mgen=%x ugen=%x tid=%x flags=%x pre=%d\n", t.pid, (unsigned long long)k.thread().tid, (unsigned long long)addr, a[1], a[2], a[3], a[5], m.pre);
     uint32_t updateval = a[1] | 3;
     if (m.pre > 0) { m.pre--; return Ret::ok(updateval); }
+    const bool firstfit = t.mem->is64 && ((a[5] & 0x20) != 0);
     m.waiting++;
     for (;;) {
         if (m.grants > 0) { m.grants--; m.waiting--; return Ret::ok(updateval); }
         if (t.exiting || k.thread().kicked) { m.waiting--; return Ret::fail(EINTR); }
-        k.ipc.cv.wait_key_until(lk, &m, Clock::now() + std::chrono::seconds(30));
+        auto st = k.ipc.cv.wait_key_until(lk, &m, Clock::now() + (firstfit ? std::chrono::milliseconds(5) : std::chrono::seconds(30)));
+        if (firstfit && st == std::cv_status::timeout && m.grants == 0) { m.waiting--; return Ret::ok(updateval); }
     }
 }
 
 // psynch_mutexdrop(mutex, mgen, ugen, tid_lo, tid_hi, flags)
 Ret sys_psynch_mutexdrop(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
+    uint64_t addr = t.mem->is64 ? k.cpu().xreg(0) : a[0];
     std::lock_guard<std::mutex> g(k.ipc.mu);
-    if (g_mx_trace) fprintf(stderr, "[mx] drop p%d t%llu lock=%x mgen=%x ugen=%x\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2]);
-    mutex_grant(k, t, a[0], a[1], a[2]);
+    if (g_mx_trace) fprintf(stderr, "[mx] drop p%d t%llu lock=%llx mgen=%x ugen=%x\n", t.pid, (unsigned long long)k.thread().tid, (unsigned long long)addr, a[1], a[2]);
+    mutex_grant(k, t, addr, a[1], a[2]);
     return Ret::ok(0);
 }
 
@@ -86,7 +91,7 @@ Ret sys_psynch_mutexdrop(Kernel& k, const uint32_t* a) {
 // Cydia's main thread hung behind a worker in pthread_cond_wait while installing WinterBoard.)
 struct CvW { uint32_t seq; bool woken = false; };
 struct Cv { std::deque<CvW*> q; int pre = 0; };
-std::map<std::pair<Task*, uint32_t>, Cv> g_cvs;
+std::map<std::pair<Task*, uint64_t>, Cv> g_cvs;
 inline bool cv_lower(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
 
 void cv_wake(Kernel& k, Cv& cv, CvW* w) {
@@ -105,11 +110,13 @@ Ret sys_psynch_cvwait(Kernel& k, const uint32_t* a) {
     uint32_t sec, nsec;
     if (t.mem->is64) { sec = (uint32_t)k.cpu().xreg(6); nsec = (uint32_t)k.cpu().xreg(7); }   // A64: in registers
     else { uint32_t sp = k.cpu().reg(13); sec = t.mem->r32(sp + 32); nsec = t.mem->r32(sp + 40); }
+    uint64_t cvaddr = t.mem->is64 ? k.cpu().xreg(0) : a[0];
+    uint64_t maddr = t.mem->is64 ? k.cpu().xreg(3) : a[4];
     std::unique_lock<std::mutex> lk(k.ipc.mu);
-    Cv& cv = g_cvs[{&t, a[0]}];
+    Cv& cv = g_cvs[{&t, cvaddr}];
     // The mutex: libpthread already did the unlock and passes it only when a waiter needs the
     // handoff (a[5], a[6] = its L and U after the unlock).
-    if (a[4]) mutex_grant(k, t, a[4], a[5], a[6]);
+    if (maddr) mutex_grant(k, t, maddr, a[5], a[6]);
     if (g_mx_trace) fprintf(stderr, "[cv] wait p%d t%llu cv=%x L=%x U=%x sec=%u nsec=%u pre=%d qn=%zu\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[3], sec, nsec, cv.pre, cv.q.size());
     if (cv.pre > 0) { cv.pre--; return Ret::ok(0x100); }
     bool timed = sec || nsec;
@@ -132,8 +139,9 @@ Ret sys_psynch_cvwait(Kernel& k, const uint32_t* a) {
 // psynch_cvsignal(cv, lsgen_lo, lsgen_hi, ugen, thread_port, mutex, ...)
 Ret sys_psynch_cvsignal(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
+    uint64_t cvaddr = t.mem->is64 ? k.cpu().xreg(0) : a[0];
     std::lock_guard<std::mutex> g(k.ipc.mu);
-    Cv& cv = g_cvs[{&t, a[0]}];
+    Cv& cv = g_cvs[{&t, cvaddr}];
     const uint32_t upto = a[1] & ~0xffu, sigseq = (a[3] & ~0xffu) + 0x100;
     if (g_mx_trace) fprintf(stderr, "[cv] signal p%d t%llu cv=%x L=%x U=%x port=%x qn=%zu pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[3], a[4], cv.q.size(), cv.pre);
     CvW* older = nullptr;
@@ -158,8 +166,9 @@ Ret sys_psynch_cvsignal(Kernel& k, const uint32_t* a) {
 std::atomic<uint32_t> g_cv_rescues{0};   // broadcasts where only the corrected count left a prepost
 Ret sys_psynch_cvbroad(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
+    uint64_t cvaddr = t.mem->is64 ? k.cpu().xreg(0) : a[0];
     std::lock_guard<std::mutex> g(k.ipc.mu);
-    Cv& cv = g_cvs[{&t, a[0]}];
+    Cv& cv = g_cvs[{&t, cvaddr}];
     if (g_mx_trace) fprintf(stderr, "[cv] broad p%d t%llu cv=%x lgen=%x sgen=%x diff=%x ugen=%x qn=%zu pre=%d\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], a[4], cv.q.size(), cv.pre);
     const int queued = (int)cv.q.size();
     cv_wake_all(k, cv);
@@ -177,8 +186,9 @@ Ret sys_psynch_cvbroad(Kernel& k, const uint32_t* a) {
 // psynch_cvclrprepost(cv, ...)
 Ret sys_psynch_cvclrprepost(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
+    uint64_t cvaddr = t.mem->is64 ? k.cpu().xreg(0) : a[0];
     std::lock_guard<std::mutex> g(k.ipc.mu);
-    g_cvs[{&t, a[0]}].pre = 0;
+    g_cvs[{&t, cvaddr}].pre = 0;
     return Ret::ok(0);
 }
 
@@ -213,7 +223,7 @@ struct Rw {
     bool last_valid = false; uint32_t last = 0;     // sequence of the last request granted here
     bool last_read = false;                         // ... and it was a reader
 };
-std::map<std::pair<Task*, uint32_t>, Rw> g_rws;
+std::map<std::pair<Task*, uint64_t>, Rw> g_rws;
 bool g_rw_trace = getenv("IOSUSER_PSYNCH_TRACE") != nullptr;
 
 inline bool seq_lower(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
@@ -255,8 +265,9 @@ void rw_note_u(Rw& r, uint32_t ugen) {
 // this request. Returns the update word; -1/EINTR makes libpthread call again.
 Ret rw_wait(Kernel& k, const uint32_t* a, bool write, bool yield) {
     Task& t = k.task();
+    uint64_t addr = t.mem->is64 ? k.cpu().xreg(0) : a[0];
     std::unique_lock<std::mutex> lk(k.ipc.mu);
-    Rw& r = g_rws[{&t, a[0]}];
+    Rw& r = g_rws[{&t, addr}];
     uint32_t seq = a[1] & ~0xffu;
     // A fresh (re)initialised lock, or a new lock at a freed one's address: a live waiter's sequence
     // is always above every unlock count seen (U <= seq - 0x100; held in the rwsim model), so U >= seq
@@ -282,8 +293,9 @@ Ret rw_wait(Kernel& k, const uint32_t* a, bool write, bool yield) {
 // rw_unlock / rw_unlock2(rwlock, lgen, ugen, rw_wc, flags). ugen is the unlock count after this unlock.
 Ret rw_unlock(Kernel& k, const uint32_t* a) {
     Task& t = k.task();
+    uint64_t addr = t.mem->is64 ? k.cpu().xreg(0) : a[0];
     std::lock_guard<std::mutex> g(k.ipc.mu);
-    Rw& r = g_rws[{&t, a[0]}];
+    Rw& r = g_rws[{&t, addr}];
     rw_note_u(r, a[2]);
     if (g_rw_trace) fprintf(stderr, "[rw] unlock p%d t%llu lock=%x L=%x U=%x S=%x qn=%zu last=%x\n", t.pid, (unsigned long long)k.thread().tid, a[0], a[1], a[2], a[3], r.q.size(), r.last);
     rw_eval(k, r);
@@ -304,7 +316,7 @@ Ret sys_rw_esrch(Kernel&, const uint32_t*) { return Ret::fail(ESRCH); }
 void psynch_forget_task(Kernel& k, Task& t) {
     std::lock_guard<std::mutex> g(k.ipc.mu);
     auto drop = [&](auto& m, auto idle) {
-        for (auto it = m.lower_bound({&t, 0u}); it != m.end() && it->first.first == &t;)
+        for (auto it = m.lower_bound({&t, 0ull}); it != m.end() && it->first.first == &t;)
             it = idle(it->second) ? m.erase(it) : std::next(it);
     };
     drop(g_mtxs, [](const Mtx& m) { return m.waiting == 0; });

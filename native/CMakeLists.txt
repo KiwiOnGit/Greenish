@@ -60,6 +60,7 @@ ios_user_target(ios-user
     kern/syscalls_ios6.cpp
     kern/syscalls_ios7.cpp
     kern/syscalls_ios8.cpp
+    kern/syscalls_ios13.cpp
     kern/bsd_ios6.cpp
     kern/psynch.cpp
     kern/bsd_file.cpp
@@ -93,6 +94,7 @@ ios_user_target(ios-user
     gfx/clcd.cpp
     gfx/coresurface.cpp
     gfx/register.cpp
+    metal/metal_host.mm
     $<IF:$<STREQUAL:${CMAKE_SYSTEM_NAME},iOS>,host/display_ios.mm,$<IF:$<BOOL:${IOS_USER_HOST_APP}>,host/display_macapp.mm,host/display.mm>>
     host/perf.cpp
     host/api.cpp
@@ -172,7 +174,7 @@ if (EXISTS "${SPEEX_SRC}/libspeex/speex.c")
     target_compile_definitions(ios-user PRIVATE IOS_USER_SPEEX=1)
 endif()
 target_compile_options(ios-user PRIVATE -Wall -Wno-unused-parameter -Wno-unused-function)
-set_source_files_properties(host/display.mm host/display_ios.mm host/display_macapp.mm audio/host_in.mm media/camera_host.mm net/weather.mm net/stocks.mm net/maps.mm net/places.mm net/knowledge.mm net/siri.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(host/display.mm host/display_ios.mm host/display_macapp.mm audio/host_in.mm media/camera_host.mm metal/metal_host.mm net/weather.mm net/stocks.mm net/maps.mm net/places.mm net/knowledge.mm net/siri.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=ios_user_main")
 endif()
@@ -195,7 +197,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR IOS_USER_HOST_APP)
     set_source_files_properties(host/upscale.mm host/framegen.mm host/location.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(ios-user PRIVATE "-framework Metal" "-framework CoreLocation")
 endif()
-target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework ImageIO" "-framework CoreText"
+target_link_libraries(ios-user PRIVATE ${_ui_fw} "-framework QuartzCore" "-framework Metal" "-framework ImageIO" "-framework CoreText"
                       "-framework CoreGraphics" "-framework UniformTypeIdentifiers"
                       "-framework AudioToolbox" "-framework CoreAudio"
                       "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo"

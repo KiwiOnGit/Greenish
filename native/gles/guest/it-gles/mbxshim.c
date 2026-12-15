@@ -1110,12 +1110,13 @@ static void gles_hand_table(void **table)
 static int GLESCreateGCWithAPI(void *sharegroup, void **fw_table, void *x_end,
                                void **gc_out, unsigned api)
 {
-    if (api > 2) return 0;
+    if (api > 3) return 0;
+    unsigned host_api = api >= 2 ? 2 : api;
     if (!gc_out || !sharegroup) return 0;
     GuestGC *gc = calloc(1, sizeof(*gc));
     if (!gc) return 0;
     if (((GuestGC *)sharegroup)->host) {
-        long long host = api ? qc(GLES_OP_NEW_CONTEXT, 0, 2, A(((GuestGC *)sharegroup)->host, api)) : -1;
+        long long host = host_api ? qc(GLES_OP_NEW_CONTEXT, 0, 2, A(((GuestGC *)sharegroup)->host, host_api)) : -1;
         /* Older hosts accept only the one-word constructor. */
         if (host == -1) host = qc(GLES_OP_NEW_CONTEXT, 0, 1, A(((GuestGC *)sharegroup)->host));
         if (host <= 0) { free(gc); return 0; }

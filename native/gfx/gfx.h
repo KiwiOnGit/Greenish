@@ -38,6 +38,7 @@ constexpr uint32_t kScreenW = 640, kScreenH = 960;   // defaults (iPhone 4); the
 constexpr uint32_t kFmtBGRA = 0x42475241;  // 'BGRA': bytes B,G,R,A in memory
 constexpr uint32_t kInfoSize = 0x4bc;       // IOSurface client info block
 constexpr uint32_t kInfoSizeV3 = 0x4b8;     // iOS 3 info block (no tile-mode byte)
+constexpr uint32_t kInfoSize13 = 0xdd0;     // iOS 13 64-bit IOSurfaceClient reply block (3536 bytes)
 
 // One IOSurface. Its pixels live in guest memory of the task that created/wrapped it (`owner`).
 struct Surface {
@@ -131,6 +132,7 @@ public:
     bool ensureMapped(Surface& s, UserClientHost* host);
     // Fill the 0x4bc client info block for `s` as seen from `host` (addresses in its task).
     void fillInfo(const Surface& s, UserClientHost* host, uint8_t* out);
+    void fillInfo13(const Surface& s, UserClientHost* host, uint8_t* out);
     void writeState(Surface& s);  // push seed/use count into the guest state block
 
     // Apply the swap block (CONTRACTS.md "Swap block") to the persistent layer state, compose, present.

@@ -50,6 +50,7 @@ const SyscallTable& ios5_table();  // ios6_table minus the xnu-2107-only calls (
 const SyscallTable& ios6_table();   // ios4_table + xnu-2107 deltas (kern/syscalls_ios6.cpp)
 const SyscallTable& ios7_table();   // ios6_table + xnu-2423 deltas (kern/syscalls_ios7.cpp)
 const SyscallTable& ios8_table();   // ios7_table + xnu-2782 deltas (kern/syscalls_ios8.cpp)
+const SyscallTable& ios13_table();  // ios8_table + xnu-6153 (iOS 13) deltas (kern/syscalls_ios13.cpp)
 
 namespace iokit { class Registry; }
 class Bootstrap;
@@ -215,6 +216,12 @@ void register_bsd_file(SyscallTable& t);
 void register_bsd_misc(SyscallTable& t);
 void register_bsd_thread(SyscallTable& t);
 void register_bsd_kqueue(SyscallTable& t);
+Ret sys_kevent_qos(Kernel& k, const uint32_t* a);   // iOS 13 kevent_qos (374)
+Ret sys_kevent_id(Kernel& k, const uint32_t* a);    // iOS 13 kevent_id (375)
+void workq_dispatch_kevents(Kernel& k, Task& t, int kqfd, uint64_t kq_id, const uint8_t* raw_events, uint32_t count);
+void kq_servicer_done(int kqfd);
+void kq_apply_workq_changes(Kernel& k, int kqfd, uint32_t chg_addr, uint32_t nchanges);
+void kq_dump_stuck(const Task& t);
 void register_bsd_proc(SyscallTable& t);
 void register_bsd_net(SyscallTable& t);
 void register_bsd_workq(SyscallTable& t);

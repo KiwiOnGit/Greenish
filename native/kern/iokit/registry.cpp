@@ -841,6 +841,93 @@ void register_service(const std::string& name, const std::vector<std::string>& c
 std::string serialize_xml(const Value& v) { std::string o; ser(v, o); return o; }
 ValueRef parse_xml(const std::string& text) { Parser p(text); return p.value(); }
 
+// OSSerializeBinary (kOSSerializeBinarySignature = 0x000000d3) -> ValueRef.
+// Used by iOS 10+ / iOS 13 IOKit *_bin MIG calls (2880..2884).
+ValueRef parse_os_bin(const uint8_t* p, size_t n) {
+    if (!p || n < 4) return nullptr;
+    uint32_t sig = 0;
+    memcpy(&sig, p, 4);
+    if (sig != 0x000000d3u) return parse_xml(std::string((const char*)p, n));
+    size_t pos = 4;
+    std::vector<ValueRef> objs;
+    std::function<ValueRef(bool&)> rd = [&](bool& end_col) -> ValueRef {
+        end_col = false;
+        if (pos + 4 > n) return nullptr;
+        uint32_t tag = 0;
+        memcpy(&tag, p + pos, 4); pos += 4;
+        end_col = (tag & 0x80000000u) != 0;
+        uint32_t type = (tag >> 24) & 0x1f;
+        uint32_t len = tag & 0x00ffffffu;
+        ValueRef v;
+        switch (type) {
+        case 1: {  // kOSSerializeDictionary
+            v = std::make_shared<Value>();
+            v->kind = Value::Dict;
+            objs.push_back(v);
+            while (pos + 4 <= n) {
+                bool ek = false, ev = false;
+                ValueRef k = rd(ek);
+                if (!k) break;
+                ValueRef val = rd(ev);
+                if (!val) break;
+                v->dict.push_back({k->str, val});
+                if (ev) break;
+            }
+            return v;
+        }
+        case 2: case 3: {  // kOSSerializeArray / kOSSerializeSet
+            v = std::make_shared<Value>();
+            v->kind = Value::Array;
+            objs.push_back(v);
+            while (pos + 4 <= n) {
+                bool ee = false;
+                ValueRef el = rd(ee);
+                if (!el) break;
+                v->array.push_back(el);
+                if (ee) break;
+            }
+            return v;
+        }
+        case 4: {  // kOSSerializeNumber (64-bit value follows)
+            if (pos + 8 > n) return nullptr;
+            uint64_t num = 0;
+            memcpy(&num, p + pos, 8); pos += 8;
+            v = Value::n(num);
+            objs.push_back(v);
+            return v;
+        }
+        case 8: case 9: {  // kOSSerializeSymbol / kOSSerializeString
+            if (pos + len > n) return nullptr;
+            size_t slen = len;
+            if (type == 8 && slen && p[pos + slen - 1] == 0) slen--;
+            v = Value::s(std::string((const char*)(p + pos), slen));
+            pos += (len + 3) & ~3u;
+            objs.push_back(v);
+            return v;
+        }
+        case 10: {  // kOSSerializeData
+            if (pos + len > n) return nullptr;
+            v = Value::d(std::string((const char*)(p + pos), len));
+            pos += (len + 3) & ~3u;
+            objs.push_back(v);
+            return v;
+        }
+        case 11: {  // kOSSerializeBoolean
+            v = Value::boolean(len != 0);
+            objs.push_back(v);
+            return v;
+        }
+        case 12: {  // kOSSerializeObject (back-reference)
+            return len < objs.size() ? objs[len] : nullptr;
+        }
+        default:
+            return nullptr;
+        }
+    };
+    bool dummy = false;
+    return rd(dummy);
+}
+
 const Value* Value::get(const std::string& k) const {
     for (auto& [kk, v] : dict)
         if (kk == k) return v.get();
@@ -1143,7 +1230,7 @@ void Registry::load_device_tree(const std::string& path) {
     apply_battery(false);   // host state, if the app already sent one (else full on external power)
     // iPhone OS 1.x lockdownd sets the serial number on IOIpodUSBDevice and opens AppleUSBDeviceMux (usbmux) at
     // start; with either missing it logs and exits 1, and SpringBoard waits on its localcomm socket forever.
-    if (profile::os().version[0] == '1') {
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
         for (const char* cls : {"IOIpodUSBDevice", "AppleUSBDeviceMux"}) {
             auto u = std::make_unique<Entry>();
             u->parent = pe;
@@ -1366,6 +1453,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
     }
     case 2803: if (it) it->idx = 0; simple(0); break;  // io_iterator_reset
     case 2834: { Reply r(m); r.ndr(); r.u32(0); r.u32(1); rep = r.build(); break; }  // io_iterator_is_valid
+    case 2877: { Reply r(m); r.ndr(); r.u32(0); r.u64(0x20190000ull); rep = r.build(); break; }  // io_server_version
     case 2804:    // io_service_get_matching_services(matching) -> existing
     case 2857: {  // ..._ool(matching OOL) -> result, existing
         std::string text;
@@ -1393,6 +1481,45 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         rep = r.build();
         break;
     }
+    case 2880:    // io_service_get_matching_service_bin(matching inband) -> service
+    case 2881: {  // io_service_get_matching_services_bin(matching inband) -> iterator
+        uint32_t off = q.args_off();
+        uint32_t cnt = m.u32(off);
+        const uint8_t* ptr = (off + 4 + cnt <= m.data.size()) ? (m.data.data() + off + 4) : nullptr;
+        ValueRef md = parse_os_bin(ptr, cnt);
+        std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
+        if (k_.trace || found.empty()) fprintf(stderr, "[iokit] get_matching_service%s_bin(%s) -> %zu\n",
+                                               m.id == 2881 ? "s" : "", md ? serialize_xml(*md).c_str() : "?", found.size());
+        Reply r(m);
+        if (m.id == 2881) r.port(send(new_iter(std::move(found))));
+        else if (found.empty()) r.port(Right{});
+        else r.port(send(port_of(found[0])));
+        rep = r.build();
+        break;
+    }
+    case 2882: {  // io_service_match_property_table_bin(matching inband) -> matches
+        uint32_t off = q.args_off();
+        uint32_t cnt = m.u32(off);
+        const uint8_t* ptr = (off + 4 + cnt <= m.data.size()) ? (m.data.data() + off + 4) : nullptr;
+        ValueRef md = parse_os_bin(ptr, cnt);
+        bool hit = false;
+        if (target && md) {
+            auto found = match(*md);
+            hit = std::find(found.begin(), found.end(), target) != found.end();
+        }
+        Reply r(m); r.ndr(); r.u32(0); r.u32(hit ? 1 : 0);
+        rep = r.build();
+        break;
+    }
+    case 2887: {  // io_device_tree_entry_exists_with_name(name) -> exists
+        std::string nm = q.cstr(0);
+        std::vector<Entry*> all;
+        if (dt_root_) walk(dt_root_, all);
+        bool exists = std::any_of(all.begin(), all.end(), [&](Entry* e) { return e->dt_name == nm || e->name == nm; });
+        Reply r(m); r.ndr(); r.u32(0); r.u32(exists ? 1 : 0);
+        rep = r.build();
+        break;
+    }
     case 2805: {  // io_registry_entry_get_property(name) -> OOL
         std::string name = q.cstr(0);
         const Value* v = target ? target->props.get(name) : nullptr;
@@ -1401,7 +1528,8 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         ool_value(*v);
         break;
     }
-    case 2855: {  // io_registry_entry_get_property_recursively(plane, name, options) -> OOL
+    case 2855:    // io_registry_entry_get_property_recursively(plane, name, options) -> OOL
+    case 2879: {  // io_registry_entry_get_property_bin(plane, name, options) -> OOL
         int nx = 0;
         std::string plane = q.cstr(0, &nx);
         int nx2 = 0;
@@ -1442,10 +1570,51 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         rep = r.build();
         break;
     }
-    case 2811:  // io_registry_entry_get_properties -> OOL
+    case 2811:    // io_registry_entry_get_properties -> OOL
+    case 2878:    // io_registry_entry_get_properties_bin -> OOL
         if (!target) { simple(kIOReturnBadArgument); break; }
         ool_value(target->props);
         break;
+    case 2888:   // io_registry_entry_get_properties_bin_buf(buf, inout bufsize) -> OOL properties
+    case 2889: { // io_registry_entry_get_property_bin_buf(plane, name, options, buf, inout bufsize) -> OOL properties
+        if (!target) { simple(kIOReturnBadArgument); break; }
+        const Value* v = nullptr;
+        int nx = 0;
+        if (m.id == 2888) {
+            v = &target->props;
+        } else {
+            std::string plane = q.cstr(0, &nx);
+            int nx2 = 0;
+            std::string name = q.cstr(nx, &nx2);
+            uint32_t options = q.arg(nx2);
+            nx = nx2 + 1;
+            if (options & 1) {   // kIORegistryIterateRecursively
+                std::vector<Entry*> order;
+                if (options & 2) for (Entry* e = target; e; e = e->parent) order.push_back(e);
+                else walk(target, order);
+                for (Entry* e : order) if ((v = e->props.get(name))) break;
+            } else {
+                v = target->props.get(name);
+            }
+            if (k_.trace) fprintf(stderr, "[iokit] get_property_bin_buf(%s, \"%s\", opt=0x%x) -> %s\n",
+                                  target->name.c_str(), name.c_str(), options, v ? "ok" : "not found");
+        }
+        if (!v) { simple(kIOReturnNotFound); break; }
+        uint64_t buf = (uint64_t)q.arg(nx) | ((uint64_t)q.arg(nx + 1) << 32);
+        uint64_t bufsize = (uint64_t)q.arg(nx + 2) | ((uint64_t)q.arg(nx + 3) << 32);
+        std::string x = serialize_xml(*v);
+        std::vector<uint8_t> b(x.begin(), x.end());
+        b.push_back(0);
+        uint32_t n = (uint32_t)b.size();
+        if (buf && n <= bufsize && k_.mem().write((uint32_t)abi64::win(buf), b.data(), n)) {
+            Reply r(m); r.ool(std::vector<uint8_t>{}); r.ndr(); r.u64(n); r.u32(0);
+            rep = r.build();
+        } else {
+            Reply r(m); r.ool(std::move(b)); r.ndr(); r.u64(0); r.u32(n);
+            rep = r.build();
+        }
+        break;
+    }
     case 2813:    // io_registry_entry_get_child_iterator(plane)
     case 2814: {  // io_registry_entry_get_parent_iterator(plane)
         if (!target) { simple(kIOReturnBadArgument); break; }
@@ -1458,6 +1627,7 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         break;
     }
     case 2812:    // io_registry_create_iterator(plane, options) on the main port
+    case 2833:    // io_registry_entry_create_iterator (xnu-2050+ / iOS 13)
     case 2835: {  // io_registry_entry_create_iterator(plane, options); on the main port, io_make_matching (below)
         if (!target && !it && !conn) {
         // io_make_matching(of_type, options, input inband) -> result, matching (io_string_t): xnu-1504/1878 MIG 2835
@@ -1582,6 +1752,30 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
                 reg->message_interest_held(se, type, arg, n);
             };
             c->host.send_interest_held = [reg, se](uint32_t type, const void* arg, size_t n) { reg->message_interest_held(se, type, arg, n); };
+            Task* stask = &sender;
+            static std::unordered_map<ipc::Port*, uint32_t> s_tag_ports;
+            struct TagPortObj : ipc::KObject {
+                ipc::Port* raw = nullptr;
+                std::shared_ptr<void> hold;
+                ~TagPortObj() override { if (raw) s_tag_ports.erase(raw); }
+                const char* kind() const override { return "iosurface_port"; }
+                void handle(Kernel&, Task&, std::unique_ptr<ipc::Message>) override {}
+            };
+            c->host.make_tag_port_held = [ipcp, stask](uint32_t tag, std::shared_ptr<void> hold) -> uint32_t {
+                auto obj = std::make_shared<TagPortObj>();
+                obj->hold = std::move(hold);
+                PortRef p = ipcp->new_port("iosurface_port", obj);
+                obj->raw = p.get();
+                s_tag_ports[p.get()] = tag;
+                p->srights++;
+                return ipcp->insert(*stask, Right{std::move(p), PORT_SEND});
+            };
+            c->host.lookup_tag_port_held = [stask](uint32_t port_name) -> uint32_t {
+                ipc::Entry* e = stask->space.find(port_name);
+                if (!e || !e->port) return 0;
+                auto it = s_tag_ports.find(e->port.get());
+                return it != s_tag_ports.end() ? it->second : 0;
+            };
         }
         c->client->host = &c->host;
         fprintf(stderr, "[iokit] service_open_extended(%s, type %u) -> %s handler\n", target->name.c_str(), type, f ? "registered" : "stub");
@@ -1734,6 +1928,21 @@ void Registry::handle(Task& sender, std::unique_ptr<Message> mp, Entry* target, 
         ValueRef md = parse_xml(text.c_str());
         std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
         fprintf(stderr, "[iokit] add_notification(%s, %s) -> %zu now\n", type.c_str(), text.c_str(), found.size());
+        if (type != "IOServicePublish" && type != "IOServiceFirstPublish" && type != "IOServiceMatched" && type != "IOServiceFirstMatch") found.clear();
+        Reply r(m); r.port(send(new_iter(std::move(found))));
+        rep = r.build();
+        break;
+    }
+    case 2883: case 2884: {  // io_service_add_notification_bin(type, matching inband, wake_port, ref) -> notification iterator
+        int nx = 0;
+        std::string type = q.cstr(0, &nx);
+        uint32_t off = q.args_off() + 4 * (uint32_t)nx;
+        uint32_t cnt = m.u32(off);
+        const uint8_t* ptr = (off + 4 + cnt <= m.data.size()) ? (m.data.data() + off + 4) : nullptr;
+        ValueRef md = parse_os_bin(ptr, cnt);
+        std::vector<Entry*> found = md ? match(*md) : std::vector<Entry*>{};
+        if (k_.trace || found.empty()) fprintf(stderr, "[iokit] add_notification_bin(%s, %s) -> %zu now\n",
+                                               type.c_str(), md ? serialize_xml(*md).c_str() : "?", found.size());
         if (type != "IOServicePublish" && type != "IOServiceFirstPublish" && type != "IOServiceMatched" && type != "IOServiceFirstMatch") found.clear();
         Reply r(m); r.port(send(new_iter(std::move(found))));
         rep = r.build();

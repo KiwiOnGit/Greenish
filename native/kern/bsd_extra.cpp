@@ -71,12 +71,39 @@ Ret sys_sem_open(Kernel& k, const uint32_t* a) {
             if ((oflag & gabi::O_CREAT_) && (oflag & gabi::O_EXCL_)) return Ret::fail(EEXIST);
             s = it->second;
         } else {
-            if (!(oflag & gabi::O_CREAT_)) return Ret::fail(ENOENT);
-            if (a[3] > 32767) return Ret::fail(EINVAL);   // SEM_VALUE_MAX
-            s = std::make_shared<Psem>();
-            s->name = name;
-            s->count = a[3];
-            g_psems[name] = s;
+            if (!(oflag & gabi::O_CREAT_)) {
+                // iOS 13 BYSetupAssistantNeedsToRun() checks sem_open("purplebuddy.sentinel", 0) instead of reading
+                // com.apple.purplebuddy.plist directly. If the overlay already has com.apple.purplebuddy.plist (setup
+                // marked done), pre-seed the sentinel so SpringBoard boots directly to Lock/Home Screen.
+                if (name == "purplebuddy.sentinel") {
+                    std::string hp = k.vfs.resolve("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist");
+                    bool done = false;
+                    if (!hp.empty()) {
+                        if (FILE* f = fopen(hp.c_str(), "rb")) {
+                            std::string buf(4096, '\0');
+                            size_t n = fread(&buf[0], 1, buf.size(), f);
+                            fclose(f);
+                            buf.resize(n);
+                            if (buf.find("SetupDone") != std::string::npos || buf.find("SetupFinishedAllSteps") != std::string::npos)
+                                done = true;
+                        }
+                    }
+                    if (done) {
+                        s = std::make_shared<Psem>();
+                        s->name = name;
+                        s->count = 0;
+                        g_psems[name] = s;
+                        if (k.trace) fprintf(stderr, "[psem] %d pre-seeded %s\n", k.task().pid, name.c_str());
+                    }
+                }
+                if (!s) return Ret::fail(ENOENT);
+            } else {
+                if (a[3] > 32767) return Ret::fail(EINVAL);   // SEM_VALUE_MAX
+                s = std::make_shared<Psem>();
+                s->name = name;
+                s->count = a[3];
+                g_psems[name] = s;
+            }
         }
     }
     auto f = std::make_shared<HostFile>(-1);

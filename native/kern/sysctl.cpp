@@ -294,6 +294,19 @@ Node& build_tree() {
 }
     lint(kn, 40, "netboot", [] { return (int64_t)0; });             // launchctl: not a netboot
     {
+        // iOS 13 libsystem_darwin: all status bits = 0b10 = customer.
+        // For containermanagerd, return 0 so _os_variant_uses_ephemeral_storage queries hw.ephemeral_storage (=1)
+        // and skips SEP enterprise persona resync.
+        Node& n = kn.add(0x150, "osvariant_status", T_QUAD | F_RD | F_LOCKED, "Q");
+        n.get = [](Ctx& c, Out& o) {
+            const auto& exe = c.k.task().exe;
+            const bool is_cm = exe.size() >= 18 && exe.compare(exe.size() - 18, 18, "/containermanagerd") == 0;
+            // Bit 14..15 = 0b11 (VP_EPHEMERAL_STORAGE = true) for containermanagerd so it skips SEP persona resync.
+            pack_i64(o, (int64_t)(is_cm ? 0x700100002aaaeaaaull : 0x700100002aaaaaaaull));
+            return 0;
+        };
+    }
+    {
         Node& n = kn.add(38, "procargs", T_OPAQ | F_RD | F_ANY | F_LOCKED, "S");
         n.takes_rest = true;
         n.get = [](Ctx& c, Out& o) { return procargs(c, o, false); };
@@ -427,6 +440,17 @@ Node& build_tree() {
     Node& hw = nd(root, 6, "hw");
     lstr(hw, 1, "machine", [] { return std::string(profile::dev().hw_machine); });
     lstr(hw, 2, "model", [] { return std::string(profile::dev().hw_model); });
+    {
+        // iOS 13 containermanagerd: without SEP/persona.kb, skip enterprise persona resync (60s retry + abort)
+        // and use standard single-user mobile containers.
+        Node& n = hw.add(0x160, "ephemeral_storage", T_INT | F_RD | F_LOCKED, "I");
+        n.get = [](Ctx& c, Out& o) {
+            const auto& exe = c.k.task().exe;
+            const bool is_cm = exe.size() >= 18 && exe.compare(exe.size() - 18, 18, "/containermanagerd") == 0;
+            pack_i32(o, is_cm ? 1 : 0);
+            return 0;
+        };
+    }
     lint(hw, 3, "ncpu", [] { return (int64_t)profile::ncpu(); });
     lint(hw, 4, "byteorder", [] { return (int64_t)1234; });
     lint(hw, 5, "physmem", phys_bytes, F_RD | F_LOCKED | F_MASKED, "IU");
@@ -445,7 +469,7 @@ Node& build_tree() {
     lint(hw, 23, "tbfrequency_compat", [] { return (int64_t)24000000; }, F_RD | F_LOCKED | F_MASKED);
     lquad(hw, 24, "memsize", phys_bytes);
     lint(hw, 25, "availcpu", [] { return (int64_t)profile::ncpu(); });
-    lint(hw, 100, "cputype", [] { return (int64_t)12; });
+    lint(hw, 100, "cputype", [] { return profile::dev().arm64 ? (int64_t)0x0100000c : (int64_t)12; });
     lint(hw, 101, "cpusubtype", [] { return (int64_t)profile::dev().cpu_subtype; });
     lint(hw, 102, "cpufamily", [] { return (int64_t)profile::dev().cpu_family; }, F_RD | F_LOCKED, "IU");   // A4: CPUFAMILY_ARM_13 (Cortex-A8)
     lquad(hw, 103, "cachelinesize", [] { return (int64_t)64; }, true);
@@ -469,7 +493,7 @@ Node& build_tree() {
     lquad(hw, 120, "tbfrequency", [] { return (int64_t)24000000; });
     lint(hw, 121, "packages", [] { return (int64_t)1; });
     lint(hw, 122, "cputhreadtype", [] { return (int64_t)0; });
-    lint(hw, 123, "cpu64bit_capable", [] { return (int64_t)0; });
+    lint(hw, 123, "cpu64bit_capable", [] { return profile::dev().arm64 ? (int64_t)1 : (int64_t)0; });
     lstr(hw, 124, "targettype", [] {   // N90AP -> N90
         std::string m = profile::dev().hw_model;
         if (m.size() > 2 && m.compare(m.size() - 2, 2, "AP") == 0) m.resize(m.size() - 2);
@@ -479,6 +503,9 @@ Node& build_tree() {
         Node& op = nd(hw, 125, "optional", F_RD | F_WR | F_LOCKED);
         lint(op, 1, "floatingpoint", [] { return (int64_t)1; });
         lint(op, 2, "neon", [] { return (int64_t)1; });
+        lint(op, 3, "arm64", [] { return profile::dev().arm64 ? (int64_t)1 : (int64_t)0; });
+        lint(op, 4, "neon_hpfp", [] { return (int64_t)1; });
+        lint(op, 5, "neon_fp16", [] { return profile::dev().arm64 ? (int64_t)1 : (int64_t)0; });
     }
 
     // ---- machdep (7): nothing on ARM in iOS 6 ----
@@ -652,6 +679,7 @@ Ret sysctl_dispatch_mib(Kernel& k, const int* mib, uint32_t namelen, const uint3
     static const bool hact = !getenv("IOSUSER_NO_HACTIVATE");
     if (hact && namelen == 2 && mib[0] == 6 && mib[1] == 2 && !newp &&
         (k.task().exe == "/usr/libexec/lockdownd" ||
+         k.task().exe == "/usr/libexec/mobileactivationd" ||
          k.task().exe == "/System/Library/PrivateFrameworks/MobileActivation.framework/Support/mobactivationd")) {
         const char* dm = profile::dev().dev_model;
         return emit(k, oldp, oldlenp, (const uint8_t*)dm, strlen(dm) + 1);

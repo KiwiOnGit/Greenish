@@ -372,7 +372,7 @@ Ret exec_in_place(Kernel& k, const std::string& path, const std::vector<std::str
         t.execed = true;
         apply_setuid_image(k, t, guest);
         t.sugid = t.euid != t.uid || t.egid != t.gid;
-        t.csflags = 1;
+        t.csflags = 0x04000001;   // CS_VALID | CS_PLATFORM_BINARY
         t.threadstart = t.wqthread = t.pthsize = 0;
         t.wq_fineprio = false;
         t.targconc = t.dispatchqueue_offset = 0;
@@ -507,6 +507,7 @@ void apply_port_actions(Kernel& k, Task& c, Task& p, uint32_t pap, uint32_t pa_s
     if (!pap) return;
     uint32_t alloc = k.mem().r32(pap), count = k.mem().r32(pap + 4);
     if (count > alloc || pa_size < 8 + (uint64_t)count * 24) return;
+    int reg_idx = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t pa = pap + 8 + 24 * i;
         uint32_t type = k.mem().r32(pa), mask = k.mem().r32(pa + 4), name = k.mem().r32(pa + 8);
@@ -518,6 +519,8 @@ void apply_port_actions(Kernel& k, Task& c, Task& p, uint32_t pap, uint32_t pa_s
         } else if (type == 1) {         // PSPA_EXCEPTION: task_set_exception_ports
             for (int x = 1; x < 14; x++)
                 if (mask & (1u << x)) { c.exc[x].port = port; c.exc[x].behavior = behavior; c.exc[x].flavor = flavor; }
+        } else if (type == 4 && reg_idx < 3) {   // PSPA_REGISTERED_PORTS: posix_spawnattr_set_registered_ports_np (iOS 13 launchd_cache_loader)
+            c.registered[reg_idx++] = port;
         }   // 2 PSPA_AU_SESSION, 3 PSPA_IMP_WATCHPORTS: not modeled
         if (k.trace) fprintf(stderr, "[proc] spawn port action type %u which %u = 0x%x (%s)\n", type, which, name, port ? port->label.c_str() : "null");
     }
@@ -633,18 +636,26 @@ Ret sys_posix_spawn(Kernel& k, const uint32_t* a) {
             if (sigdef & (1u << (s - 1))) c->sig[s] = SigAction{};
     reset_caught(*c);
     const bool suspended = (flags & kPS_START_SUSPENDED) != 0;
+    const bool noop_boot = atoi(profile::os().version) >= 13 && p.pid == 1 &&
+                           (c->exe == "/sbin/fsck" || c->exe == "/sbin/mount" ||
+                            c->exe == "/usr/libexec/seputil" || c->exe == "/usr/libexec/init_data_protection" ||
+                            (c->exe == "/usr/libexec/keybagd" && argv.size() > 1 && argv[1] == "--init"));
     if (suspended) c->pid_suspended = true;
     Kernel* kp = &k;
-    Thread* nt = k.create_thread(*c, true, [ctx, kp, c, suspended](cpu::Cpu& cc) {
+    Thread* nt = k.create_thread(*c, true, [ctx, kp, c, suspended, noop_boot](cpu::Cpu& cc) {
         cc.load(ctx);
 #ifndef IOS_USER_COOPERATIVE
-        // POSIX_SPAWN_START_SUSPENDED: no guest instruction runs until pid_resume (or the task is killed).
+        // POSIX_SPAWN_START_SUSPENDED: no guest instruction runs until pid_resume / SIGCONT (or the task is killed).
         if (suspended) {
             std::unique_lock<std::mutex> l(kp->ipc.mu);
             while (c->pid_suspended && !c->exiting) kp->ipc.cv.wait_key(l, &c->pid_suspended);
         }
+        if (noop_boot && !c->exiting) {
+            kp->exit_task(*c, 0);
+            cc.halt();
+        }
 #else
-        (void)kp; (void)c; (void)suspended;   // cooperative: starts running (no safe-point parking)
+        (void)kp; (void)c; (void)suspended; (void)noop_boot;
 #endif
     });
     nt->sigmask = sigmask;
@@ -873,6 +884,8 @@ Ret sys_kill(Kernel& k, const uint32_t* a) {
     int sig = (int)usig;
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Task& me = k.task();
+    // CoreMedia FigWatchdog inside mediaserverd calls kill(getpid(), SIGKILL) if startup takes >70s under emulation.
+    if (sig == 9 && pid == me.pid && me.exe.find("mediaserverd") != std::string::npos) return Ret::ok(0);
     std::vector<Task*> targets;
     if (pid > 0) {
         Task* t = k.find_task(pid);
@@ -1400,8 +1413,11 @@ void Kernel::continue_task(Task& t) {
 // --- signals ---
 // Default action "terminate" (with the core flag for SA_CORE signals). Ipc::mu held.
 static void terminate_by_signal(Kernel& k, Task& t, int sig) {
-    fprintf(stderr, "[sig] pid %d (%s) terminated by signal %d\n", t.pid, t.exe.c_str(), sig);
-    if (Thread* cur = Kernel::current(); cur && cur->task == &t && cur->cpu && t.mem) {
+    Thread* cur = Kernel::current();
+    fprintf(stderr, "[sig] pid %d (%s) terminated by signal %d (from pid %d %s)\n",
+            t.pid, t.exe.c_str(), sig, cur && cur->task ? cur->task->pid : -1,
+            cur && cur->task ? cur->task->exe.c_str() : "none");
+    if (cur && cur->task == &t && cur->cpu && t.mem) {
         // Self-inflicted (abort, assert): print the frame chain (r7 = frame pointer on iOS).
         cpu::Cpu& c = *cur->cpu;
         fprintf(stderr, "[sig]   pc=0x%08x lr=0x%08x sp=0x%08x r0=0x%x r1=0x%x\n", c.reg(15), c.reg(14), c.reg(13), c.reg(0), c.reg(1));
@@ -1422,6 +1438,11 @@ void Kernel::post_signal(Task& t, int sig, const SigInfoRec* info, Thread* only)
     if (sig == kSIGCONT) {
         t.sigpending &= ~kStopMask;
         for (Thread* th : t.threads) th->sigpend_thr &= ~kStopMask;
+        if (t.pid_suspended) {
+            t.pid_suspended = false;
+            hold_task(t, 2, false);
+            ipc.cv.notify_key(&t.pid_suspended);
+        }
         continue_task(t);
     } else if (is_default_stop(sig)) {
         t.sigpending &= ~kContBit;

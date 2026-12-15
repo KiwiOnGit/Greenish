@@ -14,6 +14,7 @@
 
 #include "kern/kernel.h"
 #include "kern/abi64.h"
+#include "profile/profile.h"
 
 namespace kern {
 namespace {
@@ -22,8 +23,9 @@ constexpr int kQueueAdd = 1, kQueueRemove = 2, kThreadReturn = 4, kSetConc = 8;
 // iOS 6 'new SPI' (xnu-2107): the kernel is asked for threads (no item); each runs libdispatch's
 // worker once with flags = NEWSPI | priority index | REUSE.
 constexpr int kQueueNewSpiSupp = 0x10, kQueueReqThreads = 0x20;
-constexpr uint32_t kFlagReuse = 0x20000, kFlagNewSpi = 0x40000;
-constexpr uint32_t kStackSize = 512 * 1024, kGuard = 0x1000;
+constexpr uint32_t kFlagReuse = 0x20000, kFlagNewSpi = 0x40000, kFlagKevent = 0x00080000, kFlagTsdBaseSet = 0x200000, kFlagWorkloop = 0x00400000;
+constexpr int kThreadKeventReturn = 0x40, kThreadWorkloopReturn = 0x100;
+constexpr uint32_t kStackSize = 512 * 1024;
 constexpr int kMaxWqThreads = 512;   // WORKQUEUE_MAXTHREADS
 constexpr int kWqNumPrios = 4;       // WORKQUEUE_NUMPRIOS
 constexpr uint32_t kWqOvercommit = 0x10000;   // WORKQUEUE_OVERCOMMIT
@@ -59,12 +61,31 @@ bool pop_item(Task& t, uint32_t& item, int* prio = nullptr) {
 
 void enter_item(cpu::Cpu& c, const Thread& th, uint32_t entry, uint32_t item, uint32_t reuse, int prio = 0) {
     if (c.is64()) {   // A64 _pthread_wqthread(self, kport, stackaddr, item, flags) (kern/abi64.h)
+        const bool ios13 = atoi(profile::os().version) >= 13;
+        if (!reuse && ios13) {
+            c.set_tls(th.wq_self + 0xe0);
+            if (th.task && th.task->mem) {
+                uint64_t self_va = abi64::va(th.wq_self), kp = th.wq_kport;
+                th.task->mem->write(th.wq_self + 0xe0, &self_va, 8);
+                th.task->mem->write(th.wq_self + 0xf8, &kp, 8);
+            }
+        }
         c.set_xreg(0, abi64::va(th.wq_self));
         c.set_xreg(1, th.wq_kport);
         c.set_xreg(2, abi64::va_or_null(th.wq_stack));
         c.set_xreg(3, abi64::va_or_null(item));
-        c.set_xreg(4, item == 0 ? (kFlagNewSpi | ((uint32_t)prio & ~kFineIdxMask) | (reuse ? kFlagReuse : 0)) : reuse);
-        c.set_xreg(31, abi64::va(th.wq_self));
+        uint32_t fl;
+        if (ios13) {
+            uint32_t idx = ((uint32_t)prio >> 8) & 0xff;
+            uint32_t qos13 = 6 - (idx > 5 ? 2 : idx);   // 1..6 (THREAD_QOS_MAINTENANCE..USER_INTERACTIVE)
+            uint32_t oc = (uint32_t)prio & kWqOvercommit;
+            fl = kFlagNewSpi | kFlagTsdBaseSet | oc | 0x4000u | qos13 | (reuse ? kFlagReuse : 0);
+        } else {
+            fl = item == 0 ? (kFlagNewSpi | ((uint32_t)prio & ~kFineIdxMask) | (reuse ? kFlagReuse : 0)) : reuse;
+        }
+        c.set_xreg(4, fl);
+        c.set_xreg(5, 0);
+        c.set_xreg(31, abi64::va(th.wq_self - 0x40));
         c.set_xreg(30, 0);
         c.set_xreg(32, abi64::va(entry));
         return;
@@ -80,16 +101,96 @@ void enter_item(cpu::Cpu& c, const Thread& th, uint32_t entry, uint32_t item, ui
     c.set_cpsr(0x10 | ((entry & 1) ? 0x20 : 0));
 }
 
+void enter_kevents(cpu::Cpu& c, Task& t, const Thread& th, uint32_t entry, uint64_t kq_id, const std::vector<uint8_t>& raw, uint32_t reuse) {
+    const uint32_t nbytes = (uint32_t)raw.size();
+    const uint32_t count = nbytes / 72;
+    // libdispatch writes deferred kevent_qos_s updates upward from keventlist before WQOPS_THREAD_WORKLOOP_RETURN.
+    // Reserve 16 KB below th.wq_self so event[2+] never overwrites self->sig at th.wq_self + 0.
+    const uint32_t reserve = (nbytes + 64 > 0x4000u) ? (nbytes + 64) : 0x4000u;
+    const uint32_t kev_off = (th.wq_self - reserve) & ~15u;
+    if (t.mem) {
+        if (nbytes) t.mem->write(kev_off, raw.data(), nbytes);
+        // For WQ_FLAG_THREAD_WORKLOOP, _pthread_wqthread passes (keventlist - 8) as uint64_t *wlh_id.
+        t.mem->write(kev_off - 8, &kq_id, 8);
+    }
+    if (c.is64()) {
+        if (!reuse) {
+            c.set_tls(th.wq_self + 0xe0);
+            if (t.mem) {
+                uint64_t self_va = abi64::va(th.wq_self), kp = th.wq_kport;
+                t.mem->write(th.wq_self + 0xe0, &self_va, 8);
+                t.mem->write(th.wq_self + 0xf8, &kp, 8);
+            }
+        }
+        // iOS 13 _pthread_wqthread(self, kport, stackaddr, keventlist, flags, nevents)
+        c.set_xreg(0, abi64::va(th.wq_self));
+        c.set_xreg(1, th.wq_kport);
+        c.set_xreg(2, abi64::va(th.wq_stack));
+        c.set_xreg(3, abi64::va(kev_off));
+        const uint32_t mode = kq_id ? kFlagWorkloop : kFlagKevent;
+        c.set_xreg(4, mode | kFlagTsdBaseSet | 0x4004u | (reuse ? kFlagReuse : 0));
+        c.set_xreg(5, count);
+        c.set_xreg(31, abi64::va((kev_off - 16) & ~15u));
+        c.set_xreg(30, 0);
+        c.set_xreg(32, abi64::va(entry));
+        return;
+    }
+    c.set_reg(0, th.wq_self);
+    c.set_reg(1, th.wq_kport);
+    c.set_reg(2, kev_off);
+    c.set_reg(3, count);
+    c.set_reg(4, (kq_id ? kFlagWorkloop : kFlagKevent) | 0x15u | (reuse ? kFlagReuse : 0));
+    c.set_reg(13, kev_off - 16);
+    c.set_reg(14, 0);
+    c.set_reg(15, entry & ~1u);
+    c.set_cpsr(0x10 | ((entry & 1) ? 0x20 : 0));
+}
+
+bool spawn_wq_kevent_thread(Kernel& k, Task& t, int kqfd, uint64_t kq_id, std::vector<uint8_t> raw) {
+    if (!t.mem) return false;
+    const uint32_t pg = t.mem->is64 ? 0x4000 : mem::kPageSize;
+    uint32_t pth = (t.pthsize + pg - 1) & ~(pg - 1);
+    uint32_t guard = pg;
+    uint32_t total = guard + kStackSize + pth;
+    int err = 0;
+    uint32_t base = k.do_mmap(t, 0, total, 3, 0x1002, -1, 0, err);
+    if (err || !base) return false;
+    t.mem->protect(base, guard, 0);
+    uint32_t self = base + guard + kStackSize, stack = base + guard, entry = t.wqthread;
+    auto box = std::make_shared<Thread*>(nullptr);
+    auto batch = std::make_shared<std::vector<uint8_t>>(std::move(raw));
+    Thread* nt = k.create_thread(t, true, [&k, box, &t, entry, kq_id, batch](cpu::Cpu& c) {
+        { std::lock_guard<std::mutex> lk(k.ipc.mu); }
+        enter_kevents(c, t, **box, entry, kq_id, *batch, 0);
+    });
+    *box = nt;
+    nt->wq = true;
+    nt->sigmask = kWqSigMask;
+    nt->wq_self = self;
+    nt->wq_stack = stack;
+    nt->wq_cur_kqfd = kqfd;
+    nt->stk_lo = base; nt->stk_hi = self + pth;
+    nt->port->srights++;
+    nt->wq_kport = k.ipc.insert(t, ipc::Right{nt->port, ipc::PORT_SEND});
+    t.wq_threads++;
+    return true;
+}
+
 // New workqueue thread for `item`. Ipc::mu held.
 bool spawn_wq_thread(Kernel& k, Task& t, uint32_t item, int prio = 0) {
-    uint32_t pth = (t.pthsize + mem::kPageMask) & ~mem::kPageMask;
+    const uint32_t pg = t.mem->is64 ? 0x4000 : mem::kPageSize;
+    uint32_t pth = (t.pthsize + pg - 1) & ~(pg - 1);
+    uint32_t guard = pg;
     int err;
-    uint32_t base = k.do_mmap(0, kGuard + kStackSize + pth, 3, 0x1002, -1, 0, err);
+    uint32_t base = k.do_mmap(t, 0, guard + kStackSize + pth, 3, 0x1002, -1, 0, err);
     if (err) return false;
-    t.mem->protect(base, kGuard, 0);
-    uint32_t self = base + kGuard + kStackSize, stack = base + kGuard, entry = t.wqthread;
+    t.mem->protect(base, guard, 0);
+    uint32_t self = base + guard + kStackSize, stack = base + guard, entry = t.wqthread;
     auto box = std::make_shared<Thread*>(nullptr);
-    Thread* nt = k.create_thread(t, true, [box, entry, item, prio](cpu::Cpu& c) { enter_item(c, **box, entry, item, 0, prio); });
+    Thread* nt = k.create_thread(t, true, [&k, box, entry, item, prio](cpu::Cpu& c) {
+        { std::lock_guard<std::mutex> lk(k.ipc.mu); }
+        enter_item(c, **box, entry, item, 0, prio);
+    });
     *box = nt;
     nt->wq = true;
     nt->sigmask = kWqSigMask;
@@ -118,7 +219,10 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
     Thread& me = k.thread();
     std::unique_lock<std::mutex> lk(k.ipc.mu);
     if ((int)a[0] == kQueueNewSpiSupp) return Ret::ok(0);
-    if ((int)a[0] == kQueueReqThreads) {
+    if ((int)a[0] == 0x80 /* WQOPS_SET_EVENT_MANAGER_PRIORITY */ ||
+        (int)a[0] == 0x200 /* WQOPS_SHOULD_NARROW */ ||
+        (int)a[0] == 0x400 /* WQOPS_SETUP_DISPATCH */) return Ret::ok(0);
+    if ((int)a[0] == kQueueReqThreads || (int)a[0] == 0x800 /* WQOPS_QUEUE_REQTHREADS2 */) {
         if (!t.wqthread) return Ret::fail(EINVAL);
         // affinity = thread count, prio = priority [| WORKQUEUE_OVERCOMMIT] (xnu workq_kernreturn);
         // iOS 8: prio = pthread_priority_t, overcommit = _PTHREAD_PRIORITY_OVERCOMMIT_FLAG (bit 31).
@@ -166,27 +270,49 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
             if (it->first == a[1]) { t.wq_items.erase(it); return Ret::ok(0); }
         return Ret::fail(ESRCH);
     }
-    case kThreadReturn: {
+    case kThreadReturn:
+    case kThreadKeventReturn:
+    case kThreadWorkloopReturn: {
         if (!me.wq) return Ret::fail(EINVAL);
         me.sigmask = kWqSigMask;   // reset to the default workqueue thread mask
-        uint32_t item; int prio = 0;
+        if (me.wq_cur_kqfd >= 0) {
+            int done_kq = me.wq_cur_kqfd;
+            me.wq_cur_kqfd = -1;
+            lk.unlock();
+            if ((a[0] == kThreadKeventReturn || a[0] == kThreadWorkloopReturn) && a[1] && a[2])
+                kq_apply_workq_changes(k, done_kq, a[1], a[2]);
+            kq_servicer_done(done_kq);
+            lk.lock();
+        }
+        uint32_t item = 0; int prio = 0;
+        int kev_kqfd = -1;
+        uint64_t kev_kqid = 0;
+        std::vector<uint8_t> kev_batch;
 #ifdef IOS_USER_COOPERATIVE
-        // A parked idle thread stays counted (QUEUE_ADD must see it as idle, or every add while a
-        // thread sleeps in the park spawns a new one); a restart does not count it again; the thread
-        // dying or leaving for another call undoes it (RestartState).
         if (!me.restart.has(sched::RestartState::kCounted)) { t.wq_idle++; me.restart.count([](void* o) { ((Task*)o)->wq_idle--; }, &t); }
 #else
         t.wq_idle++;
 #endif
-        auto idle_until = std::chrono::steady_clock::now() + std::chrono::seconds(kReducePoolSecs);
+        // On 64-bit iOS 13, retiring a wq thread directly in the kernel unmaps its pthread_t without
+        // unlinking it from libsystem_pthread's __pthread_head, causing "pthread_t was corrupted"
+        // when mmap reuses that VA. Keep idle 64-bit wq threads parked for reuse instead.
+        auto idle_until = std::chrono::steady_clock::now() + std::chrono::seconds((t.mem && t.mem->is64) ? 3600 : kReducePoolSecs);
 #ifdef IOS_USER_COOPERATIVE
         idle_until = coop::deadline_once(me, idle_until);
 #endif
-        bool got = false;
+        bool got = false, got_kev = false;
         for (;;) {
+            if (!t.wq_kevents.empty()) {
+                kev_kqfd = t.wq_kevents.front().kqfd;
+                kev_kqid = t.wq_kevents.front().kq_id;
+                kev_batch = std::move(t.wq_kevents.front().raw);
+                t.wq_kevents.pop_front();
+                got_kev = true;
+                break;
+            }
             if (pop_item(t, item, &prio)) { got = true; break; }
             if (t.exiting) break;
-            if (k.ipc.cv.wait_key_until(lk, &t.wq_items, idle_until, ipc::WaitPoint::WorkqPark) == std::cv_status::timeout && t.wq_items.empty()) break;
+            if (k.ipc.cv.wait_key_until(lk, &t.wq_items, idle_until, ipc::WaitPoint::WorkqPark) == std::cv_status::timeout && t.wq_items.empty() && t.wq_kevents.empty()) break;
 #ifdef IOS_USER_COOPERATIVE
             if (k.ipc.cv.parked()) return Ret::fail(EINTR);   // cooperative: restart, still counted
 #endif
@@ -195,7 +321,7 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
         me.restart.undo = nullptr;   // uncounted here, not again by finish()
 #endif
         t.wq_idle--;
-        if (!got) {
+        if (!got && !got_kev) {
             // Idle too long (or exiting): the thread goes away.
             t.wq_threads--;
             if (k.trace) fprintf(stderr, "[wq] %d tid %llu retires\n", t.pid, (unsigned long long)me.tid);
@@ -204,7 +330,12 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
             k.cpu().halt();
             return Ret::none();
         }
+        if (got_kev) me.wq_cur_kqfd = kev_kqfd;
         lk.unlock();
+        if (got_kev) {
+            enter_kevents(k.cpu(), t, me, t.wqthread, kev_kqid, kev_batch, 1);
+            return Ret::none();
+        }
         if (k.trace) fprintf(stderr, "[wq] %d tid %llu reused for item 0x%x\n", t.pid, (unsigned long long)me.tid, item);
         enter_item(k.cpu(), me, t.wqthread, item, 1, prio);
         return Ret::none();
@@ -218,6 +349,24 @@ Ret sys_workq_kernreturn(Kernel& k, const uint32_t* a) {
 }
 
 }  // namespace
+
+void workq_dispatch_kevents(Kernel& k, Task& t, int kqfd, uint64_t kq_id, const uint8_t* raw_events, uint32_t count) {
+    if (!count || !t.wqthread || t.exiting) return;
+    std::vector<uint8_t> batch(raw_events, raw_events + (size_t)count * 72);
+    std::lock_guard<std::mutex> g(k.ipc.mu);
+    if (t.exiting || !t.wqthread) return;
+    t.wq_kevents.push_back({kqfd, kq_id, std::move(batch)});
+    if ((int)(t.wq_items.size() + t.wq_kevents.size()) <= t.wq_idle) {
+        k.ipc.cv.notify_key_one(&t.wq_items);
+        return;
+    }
+    if (t.wq_threads < kMaxWqThreads) {
+        auto b = std::move(t.wq_kevents.front());
+        t.wq_kevents.pop_front();
+        if (!spawn_wq_kevent_thread(k, t, b.kqfd, b.kq_id, std::move(b.raw)))
+            t.wq_kevents.push_front(std::move(b));
+    }
+}
 
 void register_bsd_workq(SyscallTable& t) {
     t.bsd[367] = sys_workq_open;

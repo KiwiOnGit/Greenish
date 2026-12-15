@@ -102,10 +102,15 @@ Kernel::Kernel(Vfs& v, const SyscallTable& t, bool tr) : vfs(v), table(t), trace
     w16(0x26, 64);          // _COMM_PAGE_CACHE_LINESIZE
     if (profile::mig64()) {   // iOS 5+ (the iOS 5 commpage is still at 0x40000000)
         // iOS 5+ libdispatch sizes its allocator from these (zero made vm_map(size 0) and a crash).
+        *(g_commpage + 0x24) = 12;     // _COMM_PAGE_USER_PAGE_SHIFT_32 (4 KB)
+        *(g_commpage + 0x25) = 14;     // _COMM_PAGE_USER_PAGE_SHIFT_64 (16 KB)
         *(g_commpage + 0x34) = ncpu;   // _COMM_PAGE_ACTIVE_CPUS
         *(g_commpage + 0x35) = ncpu;   // _COMM_PAGE_PHYSICAL_CPUS
         *(g_commpage + 0x36) = ncpu;   // _COMM_PAGE_LOGICAL_CPUS
-        w32(0x38, profile::physmem_mb() << 20);   // _COMM_PAGE_MEMORY_SIZE
+        *(g_commpage + 0x37) = 14;     // _COMM_PAGE_KERNEL_PAGE_SHIFT (16 KB)
+        uint64_t memsz = (uint64_t)profile::physmem_mb() << 20;
+        memcpy(g_commpage + 0x38, &memsz, 8);   // _COMM_PAGE_MEMORY_SIZE
+        w32(0x40, profile::dev().cpu_family);   // _COMM_PAGE_CPUFAMILY
     }
 
     struct sigaction sa{};
@@ -347,6 +352,26 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
     if (main_img.dylinker.empty()) { err = "static executables not supported"; return false; }
     m.host_loading = true;   // the loader's writes of dyld's text (write_fault) are not a guest store into shared code
     const bool dyld_ok = loader::load_macho(m, vfs.resolve(main_img.dylinker), dyld_img, err, true);
+    if (dyld_ok && dyld_img.is64 && atoi(profile::os().version) >= 13) {
+        // System daemons (/sbin/, /usr/, /System/Library/) on iOS 13 use Metal (GreenishMetal.bundle) and
+        // shouldn't pay dyld3's on-disk override overhead or load the GLES shim. User apps & tools
+        // (/Applications/, /var/containers/, /private/tmp/, etc.) get the OpenGLES override when --gl on is active.
+        const bool is_sys_daemon = guest.rfind("/sbin/", 0) == 0 || guest.rfind("/usr/", 0) == 0 ||
+                                   guest.rfind("/System/Library/", 0) == 0;
+        if (!is_sys_daemon || getenv("IOSUSER_GLES_OVERRIDE_ALL")) {
+            struct stat ov_st = {};
+            if (stat(vfs.resolve("/System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache").c_str(), &ov_st) == 0) {
+                uint32_t addr = dyld_img.mach_header + 0x2f82c;
+                if (m.r32(addr) == 0x39403408u && m.r32(addr + 4) == 0x53010500u) {
+                    m.protect(addr & ~0x3fffu, 0x4000, mem::R | mem::W);
+                    m.w32(addr, 0x52800020u);      // mov w0, #1
+                    m.w32(addr + 4, 0xd65f03c0u);  // ret
+                    m.protect(addr & ~0x3fffu, 0x4000, mem::R | mem::X);
+                    m.sc_private = true;
+                }
+            }
+        }
+    }
     m.host_loading = false;
     if (!dyld_ok) { err = "dyld: " + err; return false; }
     if (!dyld_img.is64) { err = "dyld: no arm64 slice"; return false; }
@@ -358,6 +383,18 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
             std::string e2;
             uint32_t b = loader::map_shared_cache(*cache_template64, vfs.resolve("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"), e2, &cache_hi64);
             if (!b) fprintf(stderr, "ios-user: arm64 shared cache not mapped (%s); dyld will load dylibs itself\n", e2.c_str());
+            if (b && atoi(profile::os().version) >= 13) {
+                struct stat ov_st = {};
+                if (stat(vfs.resolve("/System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache").c_str(), &ov_st) == 0) {
+                    // iOS 13 dyld3 refuses to override shared cache images on disk when cacheType==Production (1).
+                    // Flip cacheType to Development (0) in our private mapping (keeping dylibsExpectedOnDisk=0)
+                    // so only dylibs present in the overlay (OpenGLES.framework) override the shared cache.
+                    cache_template64->protect(b, 0x4000, mem::R | mem::W);
+                    uint64_t zero = 0;
+                    cache_template64->write(b + 0x68, &zero, 8);
+                    cache_template64->protect(b, 0x4000, mem::R | mem::X);
+                }
+            }
             cache_lo64 = b;
             if (b) cpu::set_shared_code_range64(abi64::kBias | b, abi64::kBias | cache_hi64);
             cache_template64->sc_private = false;
@@ -393,9 +430,123 @@ bool Kernel::load_image64(mem::GuestMem& m, const std::string& guest, const std:
     }
     if (cache_lo64) m.cow_copy_from(*cache_template64, cache_lo64, cache_hi64 - cache_lo64);
     const uint32_t stack_top = abi64::kUsrStack, stack_size = 1 << 20;
-    uint32_t sp = loader::build_stack64(m, stack_top, stack_size, main_img.mach_header, argv, envp, {path});
+    std::vector<std::string> apple = {"executable_path=" + path};
+    if (atoi(profile::os().version) >= 13) {
+        apple.push_back("ptr_munge=0x123456789abcdef0");
+        apple.push_back("stack_guard=0x1122334455667788");
+        apple.push_back("malloc_entropy=0x9a8b7c6d5e4f3a2b,0x1f2e3d4c5b6a7988");
+    }
+    uint32_t sp = loader::build_stack64(m, stack_top, stack_size, main_img.mach_header, argv, envp, apple);
     sysctl_record_args(&m, path, argv, envp);
     ctx = cpu::Context{};
+    // iOS 13.7 (17H35) mobileactivationd: activation requires Apple-signed certificates; on dev boards
+    // -[DeviceType should_hactivate] (offset 0xbe2c: `ldrb w0, [x0, #0x10]; ret`) short-circuits to FactoryActivated.
+    // Checked against original words; IOSUSER_NO_HACTIVATE=1 turns it off.
+    if (!strcmp(profile::os().build, "17H35") && guest == "/usr/libexec/mobileactivationd" && !getenv("IOSUSER_NO_HACTIVATE") &&
+        m.r32(main_img.mach_header + 0xbe2cu) == 0x39404000u && m.r32(main_img.mach_header + 0xbe30u) == 0xd65f03c0u) {
+        m.w32(main_img.mach_header + 0xbe2cu, 0x52800020u);  // mov w0, #1
+        if (trace) fprintf(stderr, "[kern] mobileactivationd 17H35: should_hactivate -> YES\n");
+    }
+    // iOS 13.7 (17H35) Setup.app: skip activation, Wi-Fi, Quick Start, MDM/CloudConfig, Software
+    // Update, SIM/cellular, Face/Touch ID, Apple Pay, Watch, and Apple ID/iCloud server panes so
+    // the user can walk through Setup Assistant cleanly to the Home Screen without activating.
+    if (!strcmp(profile::os().build, "17H35") && guest == "/Applications/Setup.app/Setup") {
+        static const uint32_t kSkipNeedsToRun[] = {
+            0x47b60u,  // ActivationController
+            0x5de88u,  // ActivateUsingComputerController
+            0xd11d0u,  // BuddyActivationBasebandDeadController
+            0x65f50u,  // CloudConfigurationRetrievalController
+            0xefadcu,  // BuddyCloudConfigController
+            0xf9778u,  // BuddyCloudConfigInstallationController
+            0xedbccu,  // BuddyWiFiController
+            0x6d470u,  // BuddyAutoUpdateController
+            0xbaf20u,  // BuddyMandatoryUpdateController
+            0x87c60u,  // BuddyScreenTimeController
+            0xb1724u,  // BuddySIMController
+            0xbf6e0u,  // BuddySIMTransferController
+            0xc1814u,  // BuddyPaymentController
+            0x45298u,  // BuddyExpressWelcomeController
+            0xa6190u,  // BuddyExpressRestoreController
+            0x66ba8u,  // BuddyHarmonyController
+            0x1d280u,  // BuddyiCloudQuotaController
+            0x54004u,  // BuddyAppleIDiCloudDrivePage
+            0x92cd4u,  // BuddyAppleIDFindMyPhonePage
+            0xfb6f4u,  // BuddyAppleIDFMiPUpdateController
+            0x214e4u,  // BuddyAppleIDPasswordChangeController
+            0xa96dcu,  // BuddyWatchMigrationController
+            0x34694u,  // BuddyPasscodeMesaController
+            0x34904u,  // BuddyMesaEnrollmentController
+            0x23eecu,  // BuddyProximityApplySettingsController
+            0x90308u,  // BuddyProximityCloudController
+            0xec920u,  // BuddyProximityPasscodeValidationController
+            0xe82e8u,  // BuddySoftwareUpdateRestoreFlow
+            0xc0bb8u,  // BuddyMultilingualFlow (blocks on languageassetd)
+            0xc75bcu,  // BuddyMultilingualExpressViewController
+            0x9b190u,  // BuddyGreenController
+            0xa27e8u,  // RetailDiagnosticsController
+            0x8e6dcu,  // BuddyTransferDataFlow
+            0xb9eccu,  // BuddyMigrationFlow
+            0x03578u,  // BuddyEDUAccountConfigurationSyncController
+            0xa1914u,  // BuddyConfiguringMultiUserController
+            0xdaa20u,  // BuddyPhoneNumberPermissionController
+            0xd4860u,  // BuddyTCController
+            0xe2cfcu,  // BuddyCombinedTermsController
+            0xcb500u,  // BuddyCloudConfigManager cloudConfigurationDetails (blocks on profiled)
+            0xcb588u,  // BuddyCloudConfigManager hasCloudConfiguration
+            0xcb63cu,  // BuddyCloudConfigManager cloudConfigWantsToSkipControllerClass:
+            0xcb9d4u,  // BuddyAppleIDFlow firstItem -> nil (skip Apple ID server flow)
+        };
+        for (uint32_t off : kSkipNeedsToRun) {
+            m.w32(main_img.mach_header + off,     0x52800000u);  // mov w0, #0
+            m.w32(main_img.mach_header + off + 4, 0xd65f03c0u);  // ret
+        }
+        // +[BFFFlow controllerNeedsToRunForClass:] (0xbc8bc): bypass BuddyCloudConfigManager
+        // and BuddyDeviceManagementSupport (which hangs on dmd) and jump straight to 0xbca60.
+        m.w32(main_img.mach_header + 0xbc8ecu, 0x1400005du);  // b +0x174 (0xbca60)
+        // Controllers without +controllerNeedsToRun:
+        // - BuddyProximitySetupController (Quick Start): return NO asynchronously in its dispatch block.
+        {
+            uint32_t a = main_img.mach_header + 0x65c90u;
+            m.w32(a +  0, 0xf9401000u);  // ldr x0, [x0, #0x20] (completion)
+            m.w32(a +  4, 0xb4000080u);  // cbz x0, +16 (ret)
+            m.w32(a +  8, 0xf9400808u);  // ldr x8, [x0, #0x10] (completion->invoke)
+            m.w32(a + 12, 0x52800001u);  // mov w1, #0 (NO)
+            m.w32(a + 16, 0xd61f0100u);  // br  x8
+            m.w32(a + 20, 0xd65f03c0u);  // ret
+        }
+        // - DeviceRestoreChoiceController: return NO asynchronously in its dispatch block (0x689c4).
+        {
+            uint32_t a = main_img.mach_header + 0x689c4u;
+            m.w32(a +  0, 0xf9401400u);  // ldr x0, [x0, #0x28] (completion)
+            m.w32(a +  4, 0xb4000080u);  // cbz x0, +16 (ret)
+            m.w32(a +  8, 0xf9400808u);  // ldr x8, [x0, #0x10] (completion->invoke)
+            m.w32(a + 12, 0x52800001u);  // mov w1, #0 (NO)
+            m.w32(a + 16, 0xd61f0100u);  // br  x8
+            m.w32(a + 20, 0xd65f03c0u);  // ret
+        }
+        // - BuddyServiceOffersController: hasServiceOffers -> NO.
+        m.w32(main_img.mach_header + 0x1a2d4u, 0x52800000u);  // mov w0, #0
+        // - BuddyFinishedController loadView: show the clickable "Get Started" button so Setup
+        //   can be completed with a tap as well as a Home gesture.
+        m.w32(main_img.mach_header + 0x5e0b8u, 0x52800020u);  // mov w0, #1 (hasHomeButton)
+        // - PearlSplashController (Face ID): force supportsPearl == NO branch -> 0x91cb4.
+        m.w32(main_img.mach_header + 0x91c38u, 0x1400001fu);  // b +0x7c (0x91cb4)
+        // - BuddySoftwareUpdateController: take the already-completed early-exit completion(NO) path.
+        m.w32(main_img.mach_header + 0xb4d3cu, 0xd503201fu);  // nop
+        // - SetupController updateLanguageLocale & observer:didObserveLanguageChange:localeChange:
+        //   skip language-change respring/restart, locale-change daemon teardown notifications
+        //   (which cause profiled/lsd/mediaserverd to exit mid-Setup), and proximity/SIM unlock,
+        //   and return YES so selecting Country/Region proceeds directly to the next pane.
+        m.w32(main_img.mach_header + 0x09270u, 0xd65f03c0u);  // ret (observer:didObserveLanguageChange:localeChange:)
+        m.w32(main_img.mach_header + 0x416e0u, 0xd503201fu);  // nop (+[NSLocale setLocaleAfterRegionChange:])
+        m.w32(main_img.mach_header + 0x0c7bcu, 0x1400007au);  // b +0x1e8 (0x0c9a4)
+        m.w32(main_img.mach_header + 0x0cb04u, 0xd503201fu);  // nop (+[NSLocale setPreferredLanguages:])
+        m.w32(main_img.mach_header + 0x0cb20u, 0xd503201fu);  // nop (AppleLanguagePreferencesChangedNotification)
+        m.w32(main_img.mach_header + 0x0cb3cu, 0xd503201fu);  // nop (AppleLocaleChangedNotification)
+        m.w32(main_img.mach_header + 0x0cb74u, 0x14000018u);  // b +0x60  (0x0cbd4)
+        m.w32(main_img.mach_header + 0x0cc30u, 0x52800020u);  // mov w0, #1 (proceed)
+        if (trace) fprintf(stderr, "[kern] Setup.app 17H35: patched activation & hardware-dependent panes\n");
+    }
     ctx.is64 = true;
     ctx.a64.sp = abi64::va(sp);
     ctx.a64.pc = abi64::va(dyld_img.entry);
@@ -1683,7 +1834,7 @@ void Kernel::dump_threads() {
     std::unique_lock<std::mutex> lk(ipc.mu, std::defer_lock);
     for (int i = 0; i < 50 && !lk.try_lock(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     for (auto& tp : tasks)
-        if (!tp->zombie && tp->mem) dump_task(*tp, lk.owns_lock());
+        if (!tp->zombie && tp->mem) { dump_task(*tp, lk.owns_lock()); kq_dump_stuck(*tp); }
 }
 
 // One task's threads: syscall + entry args, receive port for mach_msg waits (only with Ipc::mu held), r7 chain.
@@ -1725,13 +1876,15 @@ void Kernel::dump_task(Task& t, bool ipc_locked) {
                 continue;
             }
             const char* nm = n == kInSysGles ? "gles" : n < 0 ? "mach" : name_of(table.bsd_names, n >= 0x10000 ? n - 0x10000 : n);
-            fprintf(stderr, "[dump]   t%llu %s %d(0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x) pc=0x%08x lr=0x%08x", (unsigned long long)th->tid, nm, n,
+            fprintf(stderr, "[dump]   t%llu(kp=0x%x kq=%d) %s %d(0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x) pc=0x%08x lr=0x%08x", (unsigned long long)th->tid,
+                    th->wq_kport, th->wq_cur_kqfd, nm, n,
                     th->sys_r[0], th->sys_r[1], th->sys_r[2], th->sys_r[3], th->sys_r[4], th->sys_r[5], th->sys_pc, th->sys_lr);
             if (n == -31 && (th->sys_r[1] & 2) && ipc_locked) {
                 uint32_t rn = th->sys_r[4];
                 ipc::Entry* e = t.space.find(rn);
-                if (e && e->port) fprintf(stderr, " rcv %s#%llu q=%zu%s", e->port->label.c_str(), (unsigned long long)e->port->serial, e->port->queue.size(),
-                                          timers ? timers->describe(e->port.get()).c_str() : "");
+                if (e && e->port) fprintf(stderr, " rcv %s#%llu q=%zu%s%s%s", e->port->label.c_str(), (unsigned long long)e->port->serial, e->port->queue.size(),
+                                          timers ? timers->describe(e->port.get()).c_str() : "",
+                                          e->port->reply_target.empty() ? "" : " -> ", e->port->reply_target.c_str());
                 else if (e && e->pset) {
                     // S1: every member (label#serial, queued messages, mk_timer state), to see who should wake it.
                     fprintf(stderr, " rcv pset(%zu):", e->pset->members.size());
@@ -1740,6 +1893,16 @@ void Kernel::dump_task(Task& t, bool ipc_locked) {
                                 timers ? timers->describe(p).c_str() : "");
                 }
                 if (th->sys_r[1] & 1) fprintf(stderr, " send id %d", (int32_t)t.mem->r32(th->sys_r[0] + 20));
+            }
+            if (n == 515 && th->sys_r[2] == 0xffffffff && th->sys_r[4] && t.mem->is64) {
+                uint32_t q = th->sys_r[4];
+                uint64_t tgt = 0, st = 0, lbl = 0;
+                t.mem->read(q + 0x28, &tgt, 8);
+                t.mem->read(q + 0x38, &st, 8);
+                t.mem->read(q + 0x48, &lbl, 8);
+                char lb[64] = {};
+                if ((lbl >> 32) == 1) t.mem->read((uint32_t)lbl, lb, 63);
+                fprintf(stderr, " [dq=0x%x st=0x%llx tgt=0x%llx lbl=\"%s\"]", q, (unsigned long long)st, (unsigned long long)tgt, lb);
             }
             fprintf(stderr, "\n");
             if (th->sys_fp64) print_frames64(t, th->sys_fp64, th->sys_lr64);

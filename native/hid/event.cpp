@@ -14,11 +14,14 @@ constexpr uint32_t kTypeKeyboard = 3, kTypeTranslation = 4, kTypeGyro = 20, kTyp
 // iPhone OS 1.0 has one event type fewer below them (1A543a IOKit: IOHIDEventCreateDigitizerEvent type 10,
 // IOHIDEventCreateAccelerometerEvent type 12); SpringBoard reads fingers as type-10 children.
 // Read on every call, never cached: the app boots several profiles in one process.
-bool ios1() { return profile::os().version[0] == '1'; }
+bool ios1() { return profile::os().version[0] == '1' && profile::os().version[1] == '.'; }
 uint32_t typeDigitizer() { return ios1() ? 10 : 11; }
 uint32_t typeAccel() { return ios1() ? 12 : 13; }
-constexpr uint32_t kOptAbsolute = 0x1, kOptRange = 0x10000, kOptTouch = 0x20000;
+constexpr uint32_t kOptAbsolute = 0x1, kOptCollection = 0x2, kOptRange = 0x10000, kOptTouch = 0x20000;
 constexpr uint32_t kTransducerFinger = 0x22, kTransducerHand = 0x23;
+// iOS 13 IOKit _IOHIDEventCreateDigitizerFingerEvent (0x181407e1c) uses IOHIDDigitizerTransducerType enum
+// values (Finger=2, Hand=3) instead of HID Usage IDs (0x22/0x23).
+constexpr uint32_t kTransducerFinger13 = 2, kTransducerHand13 = 3;
 constexpr uint32_t kOrientationQuality = 2;
 
 // iOS 4 (and 3): header 0x18 {u64 ts, u64 senderID, u32 flags, u32 count}; event base 0x14
@@ -44,6 +47,9 @@ constexpr Layout kV70{0x24, 0x10, 0x18, 0x58, 0x24, true, true};
 // iOS 8 (12A365 IOKit _IOHIDEventCreateDigitizerEvent 0x182e03a5c): digitizer 0x5c, one more word at the end;
 // twist and auxPressure trade places (+0x28/+0x2c), both 0 here. Header and other events as 7.1.
 constexpr Layout kV8{0x1c, 0x10, 0x18, 0x5c, 0x24, true, true};
+// iOS 13 (17H35 IOKit _IOHIDEventCreateDigitizerEvent 0x181407b94, _IOHIDEventCreateKeyboardEvent 0x18140744c):
+// header 0x1c, base 0x10, keyboard 0x20, digitizer 0x68.
+constexpr Layout kV13{0x1c, 0x10, 0x20, 0x68, 0x24, true, true};
 
 // iOS 5 (9A334 IOKit _IOHIDEventCreateWithData 0x34c92504): the iOS 4 header (0x18, count at +0x14, at least
 // 0x18 bytes), events at header + running offset with the iOS 6 depth byte but no trailing 8 bytes: base 0x18
@@ -54,11 +60,12 @@ constexpr Layout kV5{0x18, 0x18, 0x20, 0x60, 0x2c, true, false};
 
 // v6: the iOS 6 family layout, which iOS 7 changed (profile version 7+).
 const Layout& layout(bool v6) {
-    const bool ios7 = atoi(profile::os().version) >= 7;   // not static: see ios1()
+    const int major = atoi(profile::os().version);   // not static: see ios1()
+    const bool ios7 = major >= 7;
     const bool ios70 = strncmp(profile::os().version, "7.0", 3) == 0;
     // iOS 4.3 (8L1 IOKit _IOHIDEventCreateWithData 0x3050fe44) already parses the iOS 5 layout: depth at +0x14.
-    if (atoi(profile::os().version) == 5 || !strncmp(profile::os().version, "4.3", 3)) return kV5;
-    return !v6 ? kV4 : ios70 ? kV70 : profile::ios8plus() ? kV8 : ios7 ? kV7 : kV6;
+    if (major == 5 || !strncmp(profile::os().version, "4.3", 3)) return kV5;
+    return !v6 ? kV4 : ios70 ? kV70 : major >= 13 ? kV13 : profile::ios8plus() ? kV8 : ios7 ? kV7 : kV6;
 }
 
 void put32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
@@ -102,8 +109,8 @@ uint8_t* base(const Layout& L, std::vector<uint8_t>& out, uint32_t size, uint32_
 
 void digitizer(const Layout& L, std::vector<uint8_t>& out, uint64_t ts, uint8_t depth, uint32_t transducer,
                uint32_t index, uint32_t identity, uint32_t mask, uint32_t childMask, bool touching, float x,
-               float y) {
-    uint32_t opts = kOptAbsolute | (touching ? kOptRange | kOptTouch : 0);
+               float y, bool isCollection = false) {
+    uint32_t opts = kOptAbsolute | (isCollection ? kOptCollection : 0) | (touching ? kOptRange | kOptTouch : 0);
     uint8_t* p = base(L, out, L.digitizer, typeDigitizer(), ts, opts, depth);
     uint8_t* d = p + L.base;  // field offsets below are relative to the end of the base
     put32(d + 0x00, (uint32_t)fixed(x));
@@ -159,9 +166,10 @@ std::vector<uint8_t> encodeDigitizer(uint64_t ts, uint32_t parentMask, bool pare
     uint32_t childMask = 0;
     for (auto& f : fingers) childMask |= f.eventMask;
     float px = fingers.empty() ? 0 : fingers[0].x, py = fingers.empty() ? 0 : fingers[0].y;
-    digitizer(L, out, ts, 0, kTransducerHand, 0, 0, parentMask, childMask, parentTouch, px, py);
+    const bool v13 = atoi(profile::os().version) >= 13;
+    digitizer(L, out, ts, 0, v13 ? kTransducerHand13 : kTransducerHand, 0, 0, parentMask, childMask, parentTouch, px, py, v13);
     for (auto& f : fingers)
-        digitizer(L, out, ts, 1, kTransducerFinger, f.index, f.identity, f.eventMask, 0, f.touching, f.x, f.y);
+        digitizer(L, out, ts, 1, v13 ? kTransducerFinger13 : kTransducerFinger, f.index, f.identity, f.eventMask, 0, f.touching, f.x, f.y);
     if (translation) {
         // 1A543a IOKit __IOHIDEventCreateAxisEvent (0x309cefa0): size 0x20, x/y/z IOFixed at data +0/+4/+8.
         // SpringBoard truncates them to integers and needs one nonzero, so a move is at least one point.

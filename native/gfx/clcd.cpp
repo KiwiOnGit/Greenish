@@ -37,7 +37,8 @@ struct ClcdClient : UserClient {
         std::mutex mu;
         std::condition_variable cv;
         bool notifyPortSet = false, stop = false, running = false;
-        uint64_t cb = 0, refcon = 0;  // guest callback + refcon from selector 9 (0 = disarmed); >= 4 GB: 64-bit client
+        uint32_t notifyType = 0;      // 0 on iOS <= 12, 5 on iOS 13 (IOMobileFramebufferEnableVSyncNotifications)
+        uint64_t cb = 0, refcon = 0;  // guest callback + refcon from selector 9/72 (0 = disarmed); >= 4 GB: 64-bit client
         uint64_t count = 0;
         uint64_t tickSeq = 0, tickNs = 0;  // host display-link ticks (purplish_host_vsync), steady ns
         uint64_t tickNo = 0;               // process-wide number of the last host tick (capped clients take every Nth)
@@ -56,9 +57,10 @@ struct ClcdClient : UserClient {
     }
 
     void setNotificationPort(uint32_t type) override {
-        if (type != 0) return;  // 1 = hot plug, 2 = CRC: never fire
+        if (type != 0 && type != 5) return;  // 0 = vsync (iOS <= 12), 5 = vsync (iOS 13); 1 = hot plug, 2/4 = CRC
         std::lock_guard<std::mutex> lk(vs->mu);
         vs->notifyPortSet = true;
+        vs->notifyType = type;
         vs->cv.notify_all();
     }
 
@@ -131,7 +133,9 @@ struct ClcdClient : UserClient {
                 }
                 uint8_t body[124];
                 size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / g->cfg.vsyncHz));
-                send(0, 53 /* kOSNotificationMessageID */, body, bn);
+                uint32_t nt = 0;
+                { std::lock_guard<std::mutex> lk(v->mu); nt = v->notifyType; }
+                send(nt, 53 /* kOSNotificationMessageID */, body, bn);
             }
             uint64_t now = kern::timerq::steady_ns(), next = dl + period;
             if (next <= now) next += ((now - next) / period + 1) * period;
@@ -234,6 +238,7 @@ struct ClcdClient : UserClient {
             }
             if (!(v->cb && v->notifyPortSet) || v->stop) continue;
             uint64_t cb = v->cb, rc = v->refcon;
+            uint32_t nt = v->notifyType;
             uint64_t n = ++v->count;
             auto send = v->send;
             char who[64];
@@ -251,7 +256,7 @@ struct ClcdClient : UserClient {
             if (perf::on) perf::vsync_stamp(v.get(), who, (uint64_t)((double)ts * 1e9 / (double)tps), late);
             uint8_t body[124];
             size_t bn = buildVsync(body, cb, rc, n, ts, (uint64_t)(tps / hz));
-            if (send) send(0, 53 /* kOSNotificationMessageID */, body, bn);
+            if (send) send(nt, 53 /* kOSNotificationMessageID */, body, bn);
             lk.lock();
         }
     }
@@ -297,8 +302,10 @@ struct ClcdClient : UserClient {
                 return ret({0xc846e000u});
             case 8:  // GetDisplaySize
                 return ret({g->cfg.width, g->cfg.height});
-            case 9: {  // Enable/DisableVSyncNotifications(cb, refcon)
+            case 9:   // Enable/DisableVSyncNotifications(cb, refcon) [iOS <= 12]
+            case 72: { // Enable/DisableNotification(cb, refcon, type, 0) [iOS 13: type 5 = VSync]
                 if (nIn < 2) return kIOReturnBadArgument;
+                if (sel == 72 && (nIn < 3 || sIn[2] != 5)) return kIOReturnSuccess;
                 std::lock_guard<std::mutex> lk(vs->mu);
                 vs->cb = sIn[0];
                 vs->refcon = sIn[1];
@@ -343,6 +350,18 @@ struct ClcdClient : UserClient {
             case 28:  // GetDotPitch: the panel's ppi (MobileGestalt main-screen-pitch). 326 unless the device sets it
                       // (iPad mini 163: UIKit then uses its 163r keyboard sizes; at 326 the keys' labels drew 2x).
                 return ret({profile::dev().dot_pitch ? (uint64_t)profile::dev().dot_pitch : 326u});
+            case 49:  // IOMobileFramebufferSurfaceIsReplaceable(id) -> bool (SwapEnd presents synchronously, so always replaceable)
+                return ret({1});
+            case 50: case 55: case 57: case 68: case 74:  // iOS 13 IOMobileFramebuffer display/color/swap options: accepted
+                for (uint32_t i = 0; i < outCap && sOut; i++) sOut[i] = 0;
+                if (nOut) *nOut = outCap;
+                if (stOut && stCap) { memset(stOut, 0, stCap); *stOutSize = stCap; }
+                return kIOReturnSuccess;
+            case 78:  // SetBlock (iOS 13 calibration/color block): accepted
+                return kIOReturnSuccess;
+            case 79:  // GetBlock (iOS 13 calibration/color block): zeroed block
+                if (stOut && stCap) { memset(stOut, 0, stCap); *stOutSize = stCap; }
+                return kIOReturnSuccess;
             case 10: case 11: case 12: case 13: case 14: case 16: case 19: case 21: case 22: case 23:
             case 26: case 30: case 31: case 32: case 33: case 34: case 35:
                 // power, TV out, flags, white-on-black, hot plug, display device, dithering, CRC ...: accepted

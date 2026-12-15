@@ -39,7 +39,10 @@ static std::string props(int page, int usage, const char* product, bool display 
 void registerUserClients(std::shared_ptr<Hid> h, bool sensors, bool compass) {
     using kern::iokit::register_user_client;
     using kern::iokit::register_service;
-    register_service(kTouchscreenClass, {kTouchscreenClass, "IOHIDEventService"}, props(0x0d, 0x0c, "Multitouch", true));
+    // iOS 13 backboardd (0x10008dc40) routes PrimaryUsage 0x0c to BKTouchPadManager (trackpad) and requires
+    // PrimaryUsage 0x04 (kHIDUsage_Dig_TouchScreen) + Built-In=true for the built-in touchscreen.
+    const int touch_usage = atoi(profile::os().version) >= 13 ? 0x04 : 0x0c;
+    register_service(kTouchscreenClass, {kTouchscreenClass, "IOHIDEventService"}, props(0x0d, touch_usage, "Multitouch", true));
     register_service(kButtonsClass, {kButtonsClass, "IOHIDEventService"}, props(0x0c, 0x01, "Buttons"));
     register_user_client(kTouchscreenClass, [h](const std::string&, uint32_t) { return makeTouchscreenClient(h); });
     register_user_client(kButtonsClass, [h](const std::string&, uint32_t) { return makeButtonsClient(h); });

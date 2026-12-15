@@ -32,10 +32,18 @@ Ret sys_exit(Kernel& k, const uint32_t* a) {
 }
 Ret sys_zero(Kernel&, const uint32_t*) { return Ret::ok(0); }  // getuid/geteuid/... = root, misc no-op successes
 Ret sys_gettimeofday(Kernel& k, const uint32_t* a) {
-    // xnu (32-bit process): seconds in r0, microseconds in r1; libSystem's stub stores them.
     struct timeval tv;
     gettimeofday(&tv, nullptr);
     if (a[1]) { int32_t tz[2] = {0, 0}; k.mem().write(a[1], tz, 8); }
+    if (k.cpu().is64()) {
+        // xnu arm64: kernel writes struct timeval { int64_t tv_sec; int32_t tv_usec; } to tp and returns 0.
+        if (a[0]) {
+            struct { int64_t sec; int32_t usec; int32_t pad; } gtv{ (int64_t)tv.tv_sec, (int32_t)tv.tv_usec, 0 };
+            if (!k.mem().write(a[0], &gtv, sizeof gtv)) return Ret::fail(EFAULT);
+        }
+        return Ret::ok(0);
+    }
+    // xnu (32-bit process): seconds in r0, microseconds in r1; libSystem's stub stores them.
     return Ret::ok64((int64_t)(uint32_t)tv.tv_sec | ((int64_t)tv.tv_usec << 32));
 }
 Ret sys_mmap(Kernel& k, const uint32_t* a) {
@@ -85,7 +93,7 @@ Ret sys_umask(Kernel& k, const uint32_t* a) { uint32_t o = k.task().umask; k.tas
 // 4 PIDPATH, 5 CDHASH, 6 PIDOFFSET, 7 ENTITLEMENTS_BLOB, 8 MARKRESTRICT; anything else EINVAL.
 Ret sys_csops(Kernel& k, const uint32_t* a) {
     const uint32_t op = a[1], addr = a[2], usize = a[3];
-    if (op > 8) return Ret::fail(EINVAL);
+    if (op > 14) return Ret::fail(EINVAL);
     if (op == 7) return net::wifi::csops_entitlements(k, a);   // CS_OPS_ENTITLEMENTS_BLOB (net/wifi.cpp)
     std::lock_guard<std::mutex> g(k.ipc.mu);
     Task* t = a[0] ? k.find_task((int)a[0]) : &k.task();
@@ -97,6 +105,76 @@ Ret sys_csops(Kernel& k, const uint32_t* a) {
     case 2: t->csflags |= 0x100; return Ret::ok(0);      // MARKHARD
     case 3: t->csflags |= 0x200; return Ret::ok(0);      // MARKKILL
     case 8: t->csflags |= 0x20000; return Ret::ok(0);    // MARKRESTRICT
+    case 9:   // CS_OPS_SET_STATUS
+        return Ret::ok(0);
+    case 11: {  // CS_OPS_IDENTITY: CS_GenericBlob { be32 magic, be32 length, char id[] }
+        // Read the real signing identifier from LC_CODE_SIGNATURE -> CS_SuperBlob -> CS_CodeDirectory.
+        std::string id;
+        {
+            std::string hp = k.vfs.resolve(t->exe);
+            int fd = open(hp.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                uint8_t mh[32];
+                if (pread(fd, mh, 32, 0) == 32) {
+                    uint32_t magic, ncmds, sizeofcmds;
+                    memcpy(&magic, mh, 4); memcpy(&ncmds, mh + 16, 4); memcpy(&sizeofcmds, mh + 20, 4);
+                    size_t hsz = (magic == 0xfeedfacfu) ? 32 : (magic == 0xfeedfaceu ? 28 : 0);
+                    if (hsz && sizeofcmds <= 65536) {
+                        std::vector<uint8_t> lcs(sizeofcmds);
+                        if (pread(fd, lcs.data(), sizeofcmds, (off_t)hsz) == (ssize_t)sizeofcmds) {
+                            size_t p = 0;
+                            for (uint32_t i = 0; i < ncmds && p + 16 <= sizeofcmds; i++) {
+                                uint32_t cmd, csz;
+                                memcpy(&cmd, lcs.data() + p, 4); memcpy(&csz, lcs.data() + p + 4, 4);
+                                if (cmd == 0x1d /* LC_CODE_SIGNATURE */) {
+                                    uint32_t doff, dsz;
+                                    memcpy(&doff, lcs.data() + p + 8, 4); memcpy(&dsz, lcs.data() + p + 12, 4);
+                                    uint32_t sb[3] = {};
+                                    auto be32 = [](uint32_t v) { return __builtin_bswap32(v); };
+                                    if (dsz >= 12 && pread(fd, sb, 12, doff) == 12 && be32(sb[0]) == 0xfade0cc0u) {
+                                        uint32_t cnt = std::min<uint32_t>(be32(sb[2]), 16);
+                                        for (uint32_t j = 0; j < cnt; j++) {
+                                            uint32_t idx[2] = {};
+                                            if (pread(fd, idx, 8, doff + 12 + j * 8) != 8) break;
+                                            if (be32(idx[0]) == 0 /* CSSLOT_CODEDIRECTORY */) {
+                                                uint32_t cdoff = doff + be32(idx[1]);
+                                                uint32_t cd[6] = {};
+                                                if (pread(fd, cd, 24, cdoff) == 24 && be32(cd[0]) == 0xfade0c02u) {
+                                                    uint32_t idoff = be32(cd[5]);
+                                                    char ibuf[256] = {};
+                                                    if (idoff && pread(fd, ibuf, sizeof(ibuf) - 1, cdoff + idoff) > 0)
+                                                        id = ibuf;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                                if (csz < 8) break;
+                                p += csz;
+                            }
+                        }
+                    }
+                }
+                close(fd);
+            }
+        }
+        if (id.empty()) {
+            size_t sl = t->exe.rfind('/');
+            id = "com.apple." + (sl == std::string::npos ? t->exe : t->exe.substr(sl + 1));
+        }
+        uint32_t len = (uint32_t)(8 + id.size() + 1);
+        if (usize < 8) return Ret::fail(ERANGE);
+        uint8_t hdr[8] = {0xfa, 0xde, 0x0c, 0x02, (uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len};
+        if (usize < len) { k.mem().write(addr, hdr, 8); return Ret::fail(ERANGE); }
+        std::vector<uint8_t> blob(len, 0);
+        memcpy(blob.data(), hdr, 8);
+        memcpy(blob.data() + 8, id.c_str(), id.size() + 1);
+        return k.mem().write(addr, blob.data(), len) ? Ret::ok(0) : Ret::fail(EFAULT);
+    }
+    case 12: case 13: return Ret::ok(0);
+    case 14: return Ret::fail(ENOENT);                   // CS_OPS_TEAMID: none for platform binaries
     case 4: {   // PIDPATH: the executable path, NUL padded to usize
         if (usize > 4096) return Ret::fail(EOVERFLOW);
         if (t->exe.size() + 1 > usize) return Ret::fail(ERANGE);
@@ -315,11 +393,15 @@ static Ret sys_sigaltstack(Kernel& k, const uint32_t* a) {
 }
 
 // mincore(addr, len, vec): one byte per page, 1 = resident (every mapped page is).
+// XNU truncates unaligned addr down to page boundary (libsqlite3 calls mincore(heap_ptr, 8, &vec)).
 static Ret sys_mincore(Kernel& k, const uint32_t* a) {
-    uint32_t start = a[0] & ~mem::kPageMask, end = (a[0] + a[1] + mem::kPageMask) & ~mem::kPageMask;
-    if (a[0] & mem::kPageMask) return Ret::fail(EINVAL);
+    uint32_t pg = k.cpu().is64() ? 0x4000u : mem::kPageSize;
+    uint32_t mask = pg - 1;
+    uint32_t start = a[0] & ~mask;
+    uint32_t end = (a[0] + a[1] + mask) & ~mask;
+    if (a[1] == 0) return Ret::ok(0);
     std::vector<uint8_t> v;
-    for (uint32_t p = start; p != end; p += mem::kPageSize) {
+    for (uint32_t p = start; p != end; p += pg) {
         if (!k.mem().is_mapped(p)) return Ret::fail(ENOMEM);
         v.push_back(1);
     }

@@ -82,6 +82,13 @@ static const Device kDevices[] = {
      "armv7", 9, 0x96077ef1, 1000000000, "AppleCS42L81Audio", "AppleVXD390",
      "AppleCS35L19Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L81Audio:Voice:glob=ap2v", 2, "Codec",
      false, "inpt=imic", false, true, false, 1, 163},
+    // iPhone X (GSM, iPhone10,6, D221AP), A11 Bionic (t8015, standard non-PAC arm64, 6 cores, 2.39 GHz), 3 GB RAM.
+    // 1125x2436 @3x OLED Super Retina, 458 ppi.
+    {"d221ap", "D221AP", "iPhone10,6", "D221AP", "D221DEV", "MQAC2", "B", "t8015", "RELEASE_ARM64_T8015",
+     1125, 2436, 3072, 8388608, "AppleD2422PMUPowerSource", 2716, nullptr,
+     "arm64", 0, 0xe81e7ef6, 2390000000, "AppleCS42L75Audio", nullptr,
+     "AppleCS35L26Audio:Speaker:inpt*=spV0/spI0/spP0/spB0/spV1/spI1/spP1/spB1 AppleCS42L75Audio:Voice:glob=ap2v/ap2d",
+     2, "Codec", true, "inpt*=imic/smic/fmic", true, true, false, 3, 458},
 };
 
 // iOS 6.1.3 status bar % per CurrentCapacity (UIKit _UIDeviceBatteryDisplayLevel). Unplugged it is
@@ -130,6 +137,10 @@ static const Os kOses[] = {
      0x2be00000},
     // iOS 8.0 (xnu-2783), iPhone 5s only, bring-up. The iOS 7 flags; table ios8_table (xnu-2782 deltas).
     {"ios8.0", "12A365", "8.0", "14.0.0", 199506, "xnu-2783.1.72~8", &kern::ios8_table,
+     0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
+     0x2be00000},
+    // iOS 13.7 (build 17H35, xnu-6153, Darwin 19.6.0), iPhone X (D221AP, standard non-PAC arm64).
+    {"ios13.7", "17H35", "13.7", "19.6.0", 199506, "xnu-6153.142.1~2", &kern::ios13_table,
      0, 0, 0, true, true, 0, false, false, 0xffff4000, true, true, true, kIos6BatteryUnplugged, kIos6BatteryCharging,
      0x2be00000},
     // iOS 4.2.1 (xnu-1504), the first bring-up target; back in bring-up on branch ios-versions (untested).
@@ -307,7 +318,7 @@ bool select(const std::string& spec, const std::string& root, const std::string&
             if (!compat.empty()) fprintf(stderr, "ios-user: DeviceTree \"%s\" has no device profile; using %s\n", compat.c_str(), d->id);
         }
     }
-    if (o->version[0] == '1' || o->version[0] == '2' || o->version[0] == '3' || o->version[0] == '4' || o->version[0] == '5')
+    if (atoi(o->version) < 6)
         fprintf(stderr, "ios-user: WARNING: profile %s is in bring-up and untested; iOS 6.1.3 is the supported target.\n", o->id);
     g_cur.os = o;
     g_dev_active = *d;

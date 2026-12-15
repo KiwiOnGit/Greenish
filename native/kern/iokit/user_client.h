@@ -56,6 +56,10 @@ struct UserClientHost {
     // Ipc::mu (any thread outside a handler call); send_interest_held is for use inside a handler call.
     std::function<void(uint32_t msg_type, const void* arg, size_t n)> send_interest;
     std::function<void(uint32_t msg_type, const void* arg, size_t n)> send_interest_held;
+    // Tagged Mach ports for cross-process IOSurface sharing (sel 35 CreateMachPort / sel 34 LookupFromMachPort; Ipc::mu held).
+    // `hold` (if non-null) is kept alive on the Mach port's KObject until the port is destroyed.
+    std::function<uint32_t(uint32_t tag, std::shared_ptr<void> hold)> make_tag_port_held;
+    std::function<uint32_t(uint32_t port_name)> lookup_tag_port_held;
 };
 
 struct UserClient {

@@ -96,6 +96,7 @@ struct Port {
                                       // receive right is destroyed it goes back in a notification
     uint32_t nsrequest_sync = 0;
     std::string label;                 // debug name ("bootstrap", "task", "reply"...)
+    std::string reply_target;          // debug: last dest sent to with this port as reply
     std::function<void()> on_destroy;  // e.g. mk_timer cleanup
 };
 

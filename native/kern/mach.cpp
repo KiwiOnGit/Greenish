@@ -428,8 +428,36 @@ void Kernel::mach_trap(int num) {
     case -92: ret = ipc.mod_refs(t, r0, RIGHT_RECEIVE, -1); break;                                          // mk_timer_destroy
     case -93: ret = timers->arm(t, r0, c.is64() ? c.xreg(1) : ((uint64_t)c.reg(1) | ((uint64_t)c.reg(2) << 32))); break;   // mk_timer_arm(name, u64; A64: in x1)
     case -94: ret = timers->cancel(t, r0, c.reg(1)); break;                                                 // mk_timer_cancel(name, *u64)
+    case -95: ret = timers->arm(t, r0, c.is64() ? c.xreg(2) : ((uint64_t)c.reg(3) | ((uint64_t)c.reg(4) << 32))); break;   // mk_timer_arm_leeway(name, flags, expire_time, leeway)
+    case -70: {  // host_create_mach_voucher_trap(host, recipes, recipes_size, voucher_out) (iOS 13 libdispatch)
+        PortRef vp = ipc.new_port("voucher");
+        uint32_t name = ipc.insert(t, send_right(vp));
+        uint32_t outp = c.reg(3);
+        ret = (outp && mem().write(outp, &name, 4)) ? 0 : KERN_INVALID_ADDRESS;
+        break;
+    }
+    case -72: {  // mach_voucher_extract_attr_recipe_trap(voucher, key, recipe, recipe_size_inout)
+        uint32_t zero = 0, outp = c.reg(3);
+        if (outp) mem().write(outp, &zero, 4);
+        ret = 0;
+        break;
+    }
+    case -50: {  // thread_get_special_reply_port (iOS 13 libdispatch)
+        PortRef p = ipc.new_port("special_reply");
+        ret = (int32_t)ipc.insert(t, Right{p, PORT_RECEIVE});
+        break;
+    }
+    case -43: {   // mach_generate_activity_id(target, count, uint64_t *activity_id)
+        static std::atomic<uint64_t> next_act{1};
+        uint32_t count = c.reg(1);
+        uint32_t out_p = c.reg(2);
+        if (!count || !out_p) { ret = KERN_INVALID_ARGUMENT; break; }
+        uint64_t id = next_act.fetch_add(count);
+        ret = mem().write(out_p, &id, 8) ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
+        break;
+    }
     case -10: case -12: case -14: case -16: case -17: case -18: case -19: case -20: case -21: case -22: case -23:
-    case -15: case -24: case -25: case -41: case -42: case -11: case -13:
+    case -15: case -24: case -25: case -40: case -41: case -42: case -11: case -13: case -76: case -77:
         // iOS 6 _kernelrpc_mach_vm_* / mach_port_* traps: libsystem_kernel falls back to the MIG call
         // on MACH_SEND_INVALID_DEST (the 8C148 libSystem never issues these). iOS 7 (xnu-2423) adds
         // vm_map (-15), port_construct/destruct (-24/-25), port_guard/unguard (-41/-42), same fallback.
@@ -969,7 +997,7 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         case 7: n = 8; break;    // TASK_KERNELMEMORY_INFO
         case 13: n = 2; info[0] = tt.euid; info[1] = tt.egid; break;   // TASK_SECURITY_TOKEN
         case 15:          // TASK_AUDIT_TOKEN: auid, euid, egid, ruid, rgid, pid, asid, pidversion
-            n = 8; info[0] = tt.uid; info[1] = tt.euid; info[2] = tt.egid; info[3] = tt.uid; info[4] = tt.gid; info[5] = (uint32_t)tt.pid; break;
+            n = 8; info[0] = tt.uid; info[1] = tt.euid; info[2] = tt.egid; info[3] = tt.uid; info[4] = tt.gid; info[5] = (uint32_t)tt.pid; info[7] = (uint32_t)tt.pid + 1; break;
         case 16: n = 4; break;   // TASK_AFFINITY_TAG_INFO
         case 17:          // TASK_DYLD_INFO: all_image_info_addr/size (u64), format (0 = 32-bit); legacy count 4 has no format
             n = cnt == 4 ? 4 : 5; info[0] = dyld_info_addr; info[2] = dyld_info_size; break;
@@ -1613,7 +1641,8 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         if (flavor == 1) {  // HOST_BASIC_INFO: 5-word old form below 12 words (xnu: < 5 is KERN_FAILURE)
             uint64_t mm = (uint64_t)profile::physmem_mb() << 20;
             const uint32_t nc = profile::ncpu();   // max_cpus, avail_cpus, physical/logical (+_max)
-            info[0] = nc; info[1] = nc; info[2] = (uint32_t)std::min<uint64_t>(mm, 0x7fffffffu); info[3] = 12; info[4] = profile::dev().cpu_subtype; info[5] = 0;   // memory_size capped at 2 GB
+            const uint32_t ctype = profile::dev().arm64 ? 0x0100000cu : 12u;
+            info[0] = nc; info[1] = nc; info[2] = (uint32_t)std::min<uint64_t>(mm, 0x7fffffffu); info[3] = ctype; info[4] = profile::dev().cpu_subtype; info[5] = 0;   // memory_size capped at 2 GB
             info[6] = nc; info[7] = nc; info[8] = nc; info[9] = nc; memcpy(&info[10], &mm, 8);
             if (cnt < 5) kr = KERN_FAILURE; else n = cnt >= 12 ? 12 : 5;
         } else if (flavor == 3) {  // HOST_SCHED_INFO
@@ -1627,6 +1656,11 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
             if (cnt < n) kr = KERN_FAILURE;
         } else if (flavor == 7 || flavor == 8) {  // HOST_SEMAPHORE_TRAPS, HOST_MACH_MSG_TRAP: capability flags, empty
             n = 0;
+        } else if (flavor == 12) {  // HOST_PREFERRED_USER_ARCH: { cpu_type, cpu_subtype }
+            info[0] = profile::dev().arm64 ? 0x0100000cu : 12u;
+            info[1] = profile::dev().cpu_subtype;
+            n = 2;
+            if (cnt < n) kr = KERN_FAILURE;
         } else {
             kr = KERN_INVALID_ARGUMENT;
         }
@@ -1650,8 +1684,9 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         std::vector<uint32_t> v;
         bool bad = false;
         for (uint32_t i = 0; i < nc && !bad; i++) {
-            if (flavor == 1) {   // PROCESSOR_BASIC_INFO: cpu_type ARM, subtype (V7 / V7S), running, slot i, master = cpu 0
-                for (uint32_t w : {12u, profile::dev().cpu_subtype, 1u, i, i == 0 ? 1u : 0u}) v.push_back(w);
+            if (flavor == 1) {   // PROCESSOR_BASIC_INFO: cpu_type ARM/ARM64, subtype, running, slot i, master = cpu 0
+                const uint32_t ctype = profile::dev().arm64 ? 0x0100000cu : 12u;
+                for (uint32_t w : {ctype, profile::dev().cpu_subtype, 1u, i, i == 0 ? 1u : 0u}) v.push_back(w);
             } else if (flavor == 2) {   // PROCESSOR_CPU_LOAD_INFO: the wall-clock ticks, same for each CPU
                 uint32_t t[4]; cpu_ticks(t); v.insert(v.end(), t, t + 4);
             } else bad = true;
@@ -1665,6 +1700,9 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
     }
     case 205: { Reply r(m); r.port(send_right(io_main_port)); rep = r.build(); break; }  // host_get_io_main
     case 206: { Reply r(m); r.port(send_right(clock_port)); rep = r.build(); break; }    // host_get_clock_service
+    case 228: simple(KERN_SUCCESS); break;                                               // host_set_multiuser_config_flags
+    case 229: { Reply r(m); r.ndr(); r.u32(0); r.u32(0x80000000u); rep = r.build(); break; }  // host_get_multiuser_config_flags (single-user iPhone)
+    case 230: { Reply r(m); r.ndr(); r.u32(0); r.u32(0); rep = r.build(); break; }            // host_check_multiuser_mode (0 = single-user)
     case 412: {  // host_get_special_port(node, which): xnu host.c; ids 1..3 are the kernel ports, 4..7 unset
         // NOTE: xnu requires the privileged host port; HostObj::priv is not enforced here because
         // mach_host_self() hands every task the unprivileged port.
@@ -1756,6 +1794,11 @@ void Kernel::kernel_mig(Task& sender, std::unique_ptr<Message> mp, Task* target,
         rep = r.build();
         break;
     }
+    case 8000:    // task_restartable_ranges_register (iOS 13 libobjc _objc_init)
+    case 8001:    // task_restartable_ranges_synchronize
+    case 225:     // host_set_atm_diagnostic_flag
+        simple(0);
+        break;
     default:
         fprintf(stderr, "[mig] UNIMPLEMENTED kernel MIG id %d %s (%s port) -> MIG_BAD_ID\n", m.id, mig_name(m.id), m.dest.port->label.c_str());
         simple(MIG_BAD_ID);

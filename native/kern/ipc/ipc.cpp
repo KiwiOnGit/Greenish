@@ -45,7 +45,7 @@ void write_trailer(Task& t, uint32_t at, const Message& m, const Port* from, uin
     tr[3] = m.sender_euid; tr[4] = m.sender_egid;
     // audit token: auid euid egid ruid rgid pid asid pidversion
     tr[5] = m.sender_euid; tr[6] = m.sender_euid; tr[7] = m.sender_egid; tr[8] = m.sender_uid; tr[9] = m.sender_gid;
-    tr[10] = (uint32_t)m.sender_pid; tr[11] = 0; tr[12] = 0;
+    tr[10] = (uint32_t)m.sender_pid; tr[11] = 0; tr[12] = m.sender_pid ? (uint32_t)m.sender_pid + 1 : 0;
     memcpy(&tr[13], &from->context, 8);
     t.mem->write(at, tr, tsize);
 }
@@ -573,6 +573,14 @@ int32_t Ipc::send(Task& t, uint32_t addr, uint32_t option, uint32_t send_size, u
             }
             m->descs.push_back(std::move(d));
         }
+    }
+    if (m->reply && m->reply.port && m->dest.port) {
+        char tb[128];
+        if (m->dest.port->receiver)
+            snprintf(tb, sizeof tb, "pid %d %s port#%llu id=%d", m->dest.port->receiver->pid, m->dest.port->receiver->exe.c_str(), (unsigned long long)m->dest.port->serial, m->id);
+        else
+            snprintf(tb, sizeof tb, "%s#%llu id=%d", m->dest.port->label.c_str(), (unsigned long long)m->dest.port->serial, m->id);
+        m->reply.port->reply_target = tb;
     }
     if (trace) {
         std::string ds;

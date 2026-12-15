@@ -280,7 +280,10 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
         if (!s.maps.count(host)) {
             uint32_t a = host->map_shared(s.hostMem.get(), s.hostSize);
 #endif
-            if (!a) return false;
+            if (!a) {
+                fprintf(stderr, "[gfx] map_shared FAILED for surface %u (%ux%u hostSize=%u)\n", s.id, s.width, s.height, s.hostSize);
+                return false;
+            }
             s.maps[host] = a;
             if (cfg.trace) fprintf(stderr, "[gfx] surface %u mapped at 0x%08x (host %p)\n", s.id, a, (void*)host);
         }
@@ -302,10 +305,59 @@ bool Gfx::ensureMapped(Surface& s, UserClientHost* host) {
 }
 
 void Gfx::writeState(Surface& s) {
-    uint32_t st[5] = {0, 0, s.seed, s.useCount, 0};
+    uint32_t propSize = 64;
+    for (const auto& kv : s.values) propSize += (uint32_t)(kv.first.size() + kv.second.size() + 32);
+    uint32_t st[10] = {0, 0, s.seed, s.useCount, 0, 0, s.seed, 0, propSize, 0};
     if (s.hasHost()) { memcpy(s.hostBase() + s.stateOff, st, sizeof st); return; }
     if (!s.owner || !s.statePtr || !s.owner->write) return;
     s.owner->write(s.statePtr, st, sizeof st);
+}
+
+void Gfx::fillInfo13(const Surface& s, UserClientHost* host, uint8_t* o) {
+    // iOS 13 64-bit IOSurfaceClient reply (0xdd0 = 3536 bytes; copied to client + 0x58).
+    // Verified from iOS 13.7 IOSurface.framework getters:
+    //   +0x00 u64 addr, +0x08 u64 state, +0x10 u64 allocSize64, +0x18 u32 id, +0x1c u32 allocSize,
+    //   +0x20 u32 width, +0x24 u32 height, +0x28 u32 bytesPerRow, +0x2c u32 offset,
+    //   +0x30 u32 pixelFormat, +0x38 u32 planeCount, +0x40 u16 bpe, +0x42 u8 elemW, +0x43 u8 elemH.
+    //   Planes (up to 32, stride 0x6c from +0x50): +0x00 w, +0x04 h, +0x0c offset, +0x10 bpr,
+    //   +0x14 size, +0x18 u16 bpe, +0x1a u8 elemW, +0x1b u8 elemH.
+    memset(o, 0, kInfoSize13);
+    uint32_t addr = s.address, state = s.statePtr;
+    if (s.hasHost()) {
+        auto it = s.maps.find(host);
+        addr = it == s.maps.end() ? 0 : it->second;
+        state = addr ? addr + s.stateOff : 0;
+    }
+    const bool c64 = !host || host->is64;
+    put_addr(o + 0x00, addr, c64);
+    put_addr(o + 0x08, state, c64);
+    uint64_t a64 = s.allocSize;
+    memcpy(o + 0x10, &a64, 8);
+    put32(o + 0x18, s.id);
+    put32(o + 0x1c, s.allocSize);
+    put32(o + 0x20, s.width);
+    put32(o + 0x24, s.height);
+    put32(o + 0x28, s.bytesPerRow);
+    put32(o + 0x2c, s.offset);
+    put32(o + 0x30, s.pixelFormat);
+    uint32_t np = (uint32_t)std::min<size_t>(s.planes.size(), 32);
+    put32(o + 0x38, np);
+    uint16_t bpe = s.bytesPerElement;
+    memcpy(o + 0x40, &bpe, 2);
+    o[0x42] = s.elemW;
+    o[0x43] = s.elemH;
+    for (uint32_t i = 0; i < np; i++) {
+        const auto& p = s.planes[i];
+        uint8_t* r = o + 0x50 + 0x6c * i;
+        put32(r + 0x00, p.width);
+        put32(r + 0x04, p.height);
+        put32(r + 0x0c, p.offset);
+        put32(r + 0x10, p.bytesPerRow);
+        put32(r + 0x14, p.size ? p.size : p.bytesPerRow * p.height);
+        memcpy(r + 0x18, &p.bytesPerElement, 2);
+        r[0x1a] = p.elemW;
+        r[0x1b] = p.elemH;
+    }
 }
 
 void Gfx::fillInfo(const Surface& s, UserClientHost* host, uint8_t* o) {
@@ -437,6 +489,54 @@ static void convertRow(uint32_t fmt, uint16_t bpe, const uint8_t* src, uint32_t*
         }
         return;
     }
+    if (fmt == 0x62336138 /* 'b3a8' BGR10_XR_sRGB */ || fmt == 0x77333072 /* 'w30r' BGR10_XR */ || fmt == 0x52313061 /* 'R10a' */ || fmt == 0x6c313072 /* 'l10r' */) {
+        // Apple 10-bit extended range (BGR10_XR): 10 bits/ch, 0.0 = 384, 1.0 = 894 (range 510).
+        auto xr10 = [](int v) -> uint32_t {
+            int c = (v - 384) * 255 / 510;
+            return (uint32_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+        };
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t p = get32(src + 4 * i);
+            uint32_t b = xr10((int)(p & 0x3ffu));
+            uint32_t g = xr10((int)((p >> 10) & 0x3ffu));
+            uint32_t r = xr10((int)((p >> 20) & 0x3ffu));
+            dst[i] = 0xff000000u | (r << 16) | (g << 8) | b;
+        }
+        return;
+    }
+    if (bpe == 8 && (fmt == 0x77343061 /* 'w40a' BGRA10_XR */ || fmt == 0x62343061 /* 'b40a' */)) {
+        auto xr10 = [](int v) -> uint32_t {
+            int c = (v - 384) * 255 / 510;
+            return (uint32_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+        };
+        for (uint32_t i = 0; i < n; i++) {
+            uint16_t ch[4];
+            memcpy(ch, src + 8 * i, 8);
+            uint32_t b = xr10((int)(ch[0] >> 6));
+            uint32_t g = xr10((int)(ch[1] >> 6));
+            uint32_t r = xr10((int)(ch[2] >> 6));
+            uint32_t a = xr10((int)(ch[3] >> 6));
+            dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        return;
+    }
+    if (bpe == 8 && fmt == 0x52476841 /* 'RGhA' RGBA16Float */) {
+        auto f16u8 = [](uint16_t h) -> uint32_t {
+            int s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+            if (s || e == 0) return 0;
+            if (e >= 15) return 255;
+            float v = ldexpf((float)(1024 + m) / 1024.0f, e - 15);
+            int c = (int)(v * 255.0f + 0.5f);
+            return (uint32_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+        };
+        for (uint32_t i = 0; i < n; i++) {
+            uint16_t ch[4];
+            memcpy(ch, src + 8 * i, 8);
+            uint32_t r = f16u8(ch[0]), g = f16u8(ch[1]), b = f16u8(ch[2]), a = f16u8(ch[3]);
+            dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        return;
+    }
     memcpy(dst, src, n * 4);  // 'BGRA' and anything else 32-bit
 }
 
@@ -509,12 +609,18 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
     // +172 two words per layer, +204 dst rects, +268 mask, +276 bg (read from backboardd's blocks).
     // iOS 8 (448 bytes): the iOS 7 block from +24 on moved down by 136 (swap id +160, ids +164, src +180,
     // dst +340, mask +404, bg +412).
-    const bool v7 = n >= 312;
+    // iOS 13 (632 bytes, decoded from IOMobileFramebufferSwapSetLayer):
+    //   +0x40 swap id, +0x44 (68) three layer ids, +0x50 (80) src rects, +0x98 (152) dst rects,
+    //   +0xc8 (200) mask, +0xd0 (208) bg, +0xd8 (216) rot[3].
+    const bool v13 = n >= 632;
+    const bool v7 = !v13 && n >= 312;
     const uint32_t d8 = n >= 448 ? 136 : 0;
     const bool sw6 = cfg.v6 || cfg.swap_v6;
-    const uint32_t mask = get32(sw + (v7 ? 268 + d8 : sw6 ? 184 : 0x70));
-    const uint32_t idOff = v7 ? 28 + d8 : 0x04, srcOff = v7 ? 44 + d8 : 0x10, dstOff = v7 ? 204 + d8 : sw6 ? 136 : 0x40,
-                   bgOff = v7 ? 276 + d8 : sw6 ? 192 : 0x78;
+    const uint32_t mask = get32(sw + (v13 ? 0xc8 : v7 ? 268 + d8 : sw6 ? 184 : 0x70));
+    const uint32_t idOff = v13 ? 0x44 : v7 ? 28 + d8 : 0x04;
+    const uint32_t srcOff = v13 ? 0x50 : v7 ? 44 + d8 : 0x10;
+    const uint32_t dstOff = v13 ? 0x98 : v7 ? 204 + d8 : sw6 ? 136 : 0x40;
+    const uint32_t bgOff = v13 ? 0xd0 : v7 ? 276 + d8 : sw6 ? 192 : 0x78;
     if (cfg.trace)
         fprintf(stderr, "[gfx] swap mask 0x%x ids %u %u %u L0 src %d,%d %dx%d dst %d,%d %dx%d bg 0x%x\n", mask, get32(sw + idOff), get32(sw + idOff + 4),
                 get32(sw + idOff + 8), (int)get32(sw + srcOff), (int)get32(sw + srcOff + 4), (int)get32(sw + srcOff + 8), (int)get32(sw + srcOff + 12),
@@ -533,7 +639,7 @@ void Gfx::composeAndPresent(const uint8_t* sw, size_t n) {
             // iOS 5/6 216-byte block: +200 + 4L = the layer's turn. IOMobileFramebufferSwapSetLayer (10B329, 9A334,
             // 9B206) stores 3 for transform 4 (90 degrees), 1 for transform 7 (270), else 0 (the 3GS camera preview
             // asks for 4). iOS 4.3's block (swap_v6 alone) keeps something else there.
-            layers[L].rot = cfg.v6 && !v7 && n >= 212 ? get32(sw + 200 + 4 * L) : 0;
+            layers[L].rot = cfg.v6 && !v7 && !v13 && n >= 212 ? get32(sw + 200 + 4 * L) : 0;
             if (layers[L].rot != 1 && layers[L].rot != 3) layers[L].rot = 0;
         }
         if (mask & 0x80000000u) bgColor = get32(sw + bgOff) | 0xff000000u;

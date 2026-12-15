@@ -98,7 +98,7 @@ struct Task {
     std::vector<uint32_t> groups{0};                // supplementary groups (getgroups; kinfo_proc ngroups), at most 16
     int sid = 0;                                    // session id (pid of the session leader); 0 = own pid (parentless task)
     bool execed = false;                            // P_EXEC: has run exec / posix_spawn (setpgid on it: EACCES)
-    uint32_t csflags = 1;                           // csops CS_OPS_STATUS (CS_VALID, plus sticky HARD / KILL / RESTRICT)
+    uint32_t csflags = 0x04000001;                  // csops CS_OPS_STATUS (CS_VALID | CS_PLATFORM_BINARY)
     // job control (kern/proc.cpp): SIGSTOP & co. stop every thread; pid_suspend is a separate hold
     // that wait4 never sees.
     bool stopped = false;
@@ -161,6 +161,11 @@ struct Task {
     // workqueue
     bool wq_open = false;
     std::deque<std::pair<uint32_t, int>> wq_items;   // (item, prio)
+    struct WqKeventBatch { int kqfd; uint64_t kq_id; std::vector<uint8_t> raw; };
+    std::deque<WqKeventBatch> wq_kevents;            // iOS 13 kevent_qos/kevent_id batches
+    int wq_kqfd = -1;                                // implicit workq kqueue host fd (kevent_qos fd=-1)
+    bool wq_kq_pump = false;                         // host pump thread running for wq_kqfd
+    std::map<uint64_t, int> id_kqfd;                 // dynamic kqueues for kevent_id (workloop id -> host kqfd)
     int wq_idle = 0, wq_threads = 0;
     // Jit of an exited thread per exclusive-monitor slot, reused by the next thread created on
     // that slot (same address space only): a fresh Jit costs a 128 MB code-cache icache flush
@@ -209,6 +214,7 @@ struct Thread {
     bool main = false;
     bool wq = false;                         // workqueue thread
     uint32_t wq_self = 0, wq_stack = 0, wq_kport = 0;
+    int wq_cur_kqfd = -1;                    // kqfd currently being serviced by this workloop/kevent thread
     bool port_dies = false;                  // thread_terminate (Mach): destroy the thread port at exit (holders get dead names)
     uint32_t stk_lo = 0, stk_hi = 0;         // kernel-allocated stack block [lo, hi) (bsdthread_create / workq)
     bool terminate = false;                  // leave the run loop for good (bsdthread_terminate, exec, wq retire)

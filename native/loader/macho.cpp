@@ -173,7 +173,24 @@ bool load_macho(mem::GuestMem& m, const std::string& path, Image& out, std::stri
 // arm64 Mach-O at window offsets (vmaddr - 4 GB + slide). LC_SEGMENT_64, LC_UNIXTHREAD (ARM_THREAD_STATE64), LC_MAIN.
 static bool load_macho64(mem::GuestMem& m, const uint8_t* h, size_t size, Image& out, std::string& err, uint32_t slide) {
     if (size < 32 || le32(h) != MH_MAGIC_64 || le32(h + 4) != CPU_TYPE_ARM64) { err = "not an arm64 Mach-O"; return false; }
-    if (!(le32(h + 24) & MH_PIE)) slide = 0;
+    uint32_t filetype = le32(h + 12);
+    uint64_t rebase = 0;
+    if (filetype == 7 /* MH_DYLINKER */) {
+        // iOS 10+ / iOS 13 dyld is linked at vmaddr 0 (not 0x120000000 like iOS 8); rebase into [4 GB, 8 GB) + slide.
+        // iOS 8 dyld already has vmaddr 0x120000000 >= kWin, so leave it unslid.
+        const uint8_t* p = h + 32;
+        uint32_t nc = le32(h + 16);
+        for (uint32_t i = 0; i < nc && p + 8 <= h + size; i++) {
+            if (le32(p) == LC_SEGMENT_64 && le64(p + 32) && le32(p + 60)) {
+                if (le64(p + 24) < kWin) rebase = kWin + (slide ? slide : 0x20000000u);
+                break;
+            }
+            p += le32(p + 4);
+        }
+        slide = 0;
+    } else if (!(le32(h + 24) & MH_PIE)) {
+        slide = 0;
+    }
     out.is64 = true;
     uint32_t ncmds = le32(h + 16);
     const uint8_t* lc = h + 32;
@@ -187,7 +204,7 @@ static bool load_macho64(mem::GuestMem& m, const uint8_t* h, size_t size, Image&
             uint64_t vmaddr = le64(lc + 24), vmsize = le64(lc + 32), fileoff = le64(lc + 40), filesize = le64(lc + 48);
             uint32_t initprot = le32(lc + 60);
             if (vmsize && initprot) {   // __PAGEZERO (prot 0, the whole low 4 GB): left unmapped
-                uint64_t va = vmaddr + slide;
+                uint64_t va = vmaddr + rebase + slide;
                 if (va < kWin || va + vmsize > 2 * kWin) { err = "arm64 segment outside the 4-8 GB window"; return false; }
                 uint32_t o = (uint32_t)(va - kWin);
                 if (!m.map(o, (uint32_t)vmsize, vmprot(initprot))) { err = "map failed"; return false; }
@@ -199,19 +216,19 @@ static bool load_macho64(mem::GuestMem& m, const uint8_t* h, size_t size, Image&
                 out.end = std::max<uint32_t>(out.end, (uint32_t)(o + vmsize));
                 if ((initprot & 4) && !out.text_hi) { out.text_lo = o; out.text_hi = (uint32_t)(o + vmsize); }
             }
-            if (!strcmp(name, "__DATA")) {   // section_64: sectname[16] segname[16] addr(8) size(8) ...
+            if (!strcmp(name, "__DATA") || !strcmp(name, "__DATA_DIRTY")) {   // section_64: sectname[16] segname[16] addr(8) size(8) ...
                 uint32_t nsects = le32(lc + 64);
                 for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80 <= cmdsize; s++) {
                     const uint8_t* sc = lc + 72 + s * 80;
                     if (!strncmp((const char*)sc, "__all_image_info", 16)) {
-                        out.all_image_info = (uint32_t)(le64(sc + 32) + slide - kWin);
+                        out.all_image_info = (uint32_t)(le64(sc + 32) + rebase + slide - kWin);
                         out.all_image_info_size = (uint32_t)le64(sc + 40);
                     }
                 }
             }
         } else if (cmd == LC_UNIXTHREAD || cmd == LC_THREAD) {
             // flavor (ARM_THREAD_STATE64 = 6), count, then x0-x28, fp, lr, sp, pc, cpsr
-            entry = le64(lc + 16 + 32 * 8) + slide;
+            entry = le64(lc + 16 + 32 * 8) + rebase + slide;
         } else if (cmd == LC_MAIN) {
             entry = le64(lc + 8);   // offset from the mach header, fixed up below
             out.has_main = true;
@@ -235,7 +252,7 @@ static void note_sc_text(uint64_t addr, uint64_t sz, uint32_t initprot) {
 uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string& err, uint32_t* hi) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "cannot open " + path; return 0; }
-    uint8_t hdr[0x200];
+    uint8_t hdr[0x1000];
     if (pread(fd, hdr, sizeof hdr, 0) != (ssize_t)sizeof hdr || memcmp(hdr, "dyld_v1", 7) != 0) {
         err = "bad shared cache header"; close(fd); return 0;
     }
@@ -261,7 +278,65 @@ uint32_t map_shared_cache(mem::GuestMem& m, const std::string& path, std::string
                 buf.done(got);
                 if (got != (ssize_t)sz) { err = "short cache read"; close(fd); return 0; }
             }
-            m.protect(o, (uint32_t)sz, vmprot(le32(e + 28)));
+        }
+        // iOS 10+ arm64 shared cache uses dyld_cache_slide_info2: __DATA pointers carry rebase chain deltas
+        // in their upper bits (delta_mask) that XNU strips when mapping the cache (even at slide 0).
+        uint64_t slide_off = le64(hdr + 0x38), slide_sz = le64(hdr + 0x40);
+        if (mc >= 2 && slide_off && slide_sz >= 40) {
+            std::vector<uint8_t> si((size_t)slide_sz);
+            if (pread(fd, si.data(), (size_t)slide_sz, (off_t)slide_off) == (ssize_t)slide_sz && le32(si.data()) == 2) {
+                uint32_t page_sz = le32(si.data() + 4);
+                uint32_t starts_off = le32(si.data() + 8), starts_cnt = le32(si.data() + 12);
+                uint32_t extras_off = le32(si.data() + 16), extras_cnt = le32(si.data() + 20);
+                uint64_t delta_mask = le64(si.data() + 24), value_add = le64(si.data() + 32);
+                uint64_t value_mask = ~delta_mask;
+                unsigned delta_shift = delta_mask ? (unsigned)__builtin_ctzll(delta_mask) : 0;
+                const uint8_t* data_e = hdr + mo + 32;   // mapping[1] = __DATA
+                uint32_t data_base = (uint32_t)(le64(data_e) - kWin);
+                uint32_t data_sz = (uint32_t)le64(data_e + 8);
+                auto unchain_at = [&](uint32_t page_off, uint32_t start_off) {
+                    uint32_t off = start_off;
+                    for (;;) {
+                        if (page_off + off + 8 > data_sz) break;
+                        uint32_t ga = data_base + page_off + off;
+                        uint64_t v = 0;
+                        m.read(ga, &v, 8);
+                        uint64_t delta = delta_mask ? ((v & delta_mask) >> delta_shift) : 0;
+                        uint64_t nv = v & value_mask;
+                        if (nv) nv += value_add;
+                        if (nv != v) m.write(ga, &nv, 8);
+                        if (!delta) break;
+                        off += (uint32_t)(delta * 4);
+                    }
+                };
+                if (page_sz && starts_off + 2ull * starts_cnt <= slide_sz) {
+                    const uint16_t* starts = (const uint16_t*)(si.data() + starts_off);
+                    const uint16_t* extras = (extras_off + 2ull * extras_cnt <= slide_sz)
+                                                 ? (const uint16_t*)(si.data() + extras_off)
+                                                 : nullptr;
+                    for (uint32_t p = 0; p < starts_cnt; p++) {
+                        uint16_t s = starts[p];
+                        if (s & 0x4000) continue;    // DYLD_CACHE_SLIDE_PAGE_ATTR_NO_REBASE (0x4000)
+                        uint32_t po = p * page_sz;
+                        if (s & 0x8000) {            // DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA
+                            uint32_t idx = s & 0x3fff;
+                            while (extras && idx < extras_cnt) {
+                                uint16_t ex = extras[idx++];
+                                unchain_at(po, (uint32_t)(ex & 0x3fff) * 4);
+                                if (ex & 0x8000) break;   // DYLD_CACHE_SLIDE_PAGE_ATTR_END
+                            }
+                        } else {
+                            unchain_at(po, (uint32_t)(s & 0x3fff) * 4);
+                        }
+                    }
+                }
+            }
+        }
+        for (uint32_t i = 0; i < mc; i++) {
+            const uint8_t* e = hdr + mo + 32 * i;
+            uint32_t o = (uint32_t)(le64(e) - kWin);
+            uint32_t sz = (uint32_t)le64(e + 8);
+            m.protect(o, sz, vmprot(le32(e + 28)));
         }
         if (hi && (uint32_t)(hi64 - kWin) > *hi) *hi = (uint32_t)(hi64 - kWin);
         close(fd);

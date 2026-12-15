@@ -1736,6 +1736,7 @@ NSString *const kEAGLColorFormatRGBA_XR10_64BPP = @"EAGLColorFormatRGBA_XR10_64B
 
 NSString *const kEAGLContextPropertySharedWithCompute = @"EAGLContextPropertySharedWithCompute";
 NSString *const kEAGLContextPropertyVisibleInDebugTools = @"EAGLContextPropertyVisibleInDebugTools";
+NSString *const kEAGLContextPropertyClientLabel = @"EAGLContextPropertyClientLabel";
 
 __attribute__((visibility("default")))
 @interface EAGLSharegroup : NSObject { @public void *_private; NSUInteger _api; }
@@ -1775,11 +1776,11 @@ __attribute__((visibility("default")))
 @implementation EAGLContext
 - (id)initWithAPI:(NSUInteger)api { return [self initWithAPI:api sharegroup:0]; }
 
-/* API 1 everywhere, 2 where the firmware has the SGX engine; the stock init answers anything else with nil. */
+/* API 1 everywhere, 2/3 where the firmware has the SGX/Metal engine; the stock init answers anything else with nil. */
 - (id)initWithAPI:(NSUInteger)api sharegroup:(EAGLSharegroup *)sharegroup
 {
     if (!(self = [super init])) return 0;
-    if ((api != 1 && !(api == 2 && fe_es2())) || !(_private = calloc(1, sizeof *_private))) { [self release]; return 0; }
+    if ((api != 1 && !((api == 2 || api == 3) && fe_es2())) || !(_private = calloc(1, sizeof *_private))) { [self release]; return 0; }
     _private->api = api;
     _private->sharegroup = sharegroup ? [sharegroup retain] : [[EAGLSharegroup alloc] initWithAPI:api];
     if (!_private->sharegroup ||

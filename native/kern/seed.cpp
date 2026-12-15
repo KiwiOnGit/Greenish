@@ -819,6 +819,87 @@ static void seed_activation_identity(const std::string& overlay) {
 #endif
 }
 
+static void seed_ios13(const std::string& overlay) {
+    if (atoi(profile::os().version) < 13) return;
+    struct stat st{};
+    // Disable hardware-specific daemons that spin or crash without real Face ID / cellular baseband.
+    std::string dir = overlay + "/private/var/db/com.apple.xpc.launchd";
+    std::string path = dir + "/disabled.plist";
+    if (stat(path.c_str(), &st) != 0) {
+        mkdir((overlay + "/private").c_str(), 0755);
+        mkdir((overlay + "/private/var").c_str(), 0755);
+        mkdir((overlay + "/private/var/db").c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        static const char kPlist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n<dict>\n"
+            "\t<key>com.apple.biometrickitd.pearl</key>\n\t<true/>\n"
+            "\t<key>com.apple.CommCenter</key>\n\t<true/>\n"
+            "\t<key>com.apple.fairplayd.H2</key>\n\t<true/>\n"
+            "</dict>\n</plist>\n";
+        if (FILE* f = fopen(path.c_str(), "w")) { fwrite(kPlist, 1, sizeof kPlist - 1, f); fclose(f); }
+    }
+    // Seed com.apple.migration.plist and com.apple.DataMigration.plist with LastBuildVersion =
+    // current OS build so com.apple.datamigrator reports "no migration needed" immediately.
+    std::string pdir = overlay + "/private/var/mobile/Library/Preferences";
+    mkdir((overlay + "/private/var/mobile").c_str(), 0755);
+    mkdir((overlay + "/private/var/mobile/Library").c_str(), 0755);
+    mkdir(pdir.c_str(), 0755);
+    std::string dm =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "\t<key>LastBuildVersion</key>\n\t<string>" + std::string(profile::os().build) + "</string>\n"
+        "\t<key>LastSystemVersion</key>\n\t<string>" + std::string(profile::os().build) + "</string>\n"
+        "</dict>\n</plist>\n";
+    for (const char* name : {"/com.apple.migration.plist", "/com.apple.DataMigration.plist"}) {
+        std::string dmpath = pdir + name;
+        if (stat(dmpath.c_str(), &st) != 0)
+            if (FILE* f = fopen(dmpath.c_str(), "w")) { fwrite(dm.data(), 1, dm.size(), f); fclose(f); }
+    }
+    // iOS 13 default WWDC 2019 wallpaper is HEIC, which decodes to transparent pixels without
+    // hardware HEVC; point iPhone10,6 at the stock iPhone X JPEG wallpaper so ImageIO decodes it
+    // cleanly in software on both Lock Screen and Home Screen.
+    std::string wpdir = overlay + "/Library/Wallpaper";
+    std::string wppath = wpdir + "/DefaultWallpapers.plist";
+    if (stat(wppath.c_str(), &st) != 0) {
+        mkdir((overlay + "/Library").c_str(), 0755);
+        mkdir(wpdir.c_str(), 0755);
+        static const char kWp[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n<dict>\n"
+            "\t<key>iPhone10,6</key>\n\t<dict>\n\t\t<key>default</key>\n\t\t<dict>\n"
+            "\t\t\t<key>default</key>\n\t\t\t<dict>\n\t\t\t\t<key>default</key>\n\t\t\t\t<dict>\n"
+            "\t\t\t\t\t<key>path</key>\n"
+            "\t\t\t\t\t<string>/Library/Wallpaper/Live/iPhone/1010.Pink-D22-D221.wallpaper/1010.Pink-375w-812h@3x~iphone.jpg</string>\n"
+            "\t\t\t\t\t<key>type</key>\n\t\t\t\t\t<string>static</string>\n"
+            "\t\t\t\t</dict>\n\t\t\t</dict>\n\t\t</dict>\n\t</dict>\n"
+            "</dict>\n</plist>\n";
+        if (FILE* f = fopen(wppath.c_str(), "w")) { fwrite(kWp, 1, sizeof kWp - 1, f); fclose(f); }
+    }
+    // Pre-cache ActivationState = Activated in Lockdown's data_ark.plist so Setup.app lets the
+    // user walk straight through Setup Assistant without hitting an Apple activation wall.
+    std::string lddir = overlay + "/private/var/root/Library/Lockdown";
+    std::string ldpath = lddir + "/data_ark.plist";
+    if (stat(ldpath.c_str(), &st) != 0) {
+        mkdir((overlay + "/private/var/root").c_str(), 0755);
+        mkdir((overlay + "/private/var/root/Library").c_str(), 0755);
+        mkdir(lddir.c_str(), 0700);
+        static const char kArk[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n<dict>\n"
+            "\t<key>-DarkProductVersion</key>\n\t<string>13.7</string>\n"
+            "\t<key>-DeviceName</key>\n\t<string>iPhone</string>\n"
+            "\t<key>-ProtocolVersion</key>\n\t<string>2</string>\n"
+            "\t<key>com.apple.mobile.lockdown_cache-ActivationState</key>\n\t<string>Activated</string>\n"
+            "</dict>\n</plist>\n";
+        if (FILE* f = fopen(ldpath.c_str(), "w")) { fwrite(kArk, 1, sizeof kArk - 1, f); fclose(f); }
+    }
+}
+
 void seed_overlay(const std::string& root, const std::string& overlay) {
     if (overlay.empty()) return;
     seed_disks(overlay);
@@ -828,7 +909,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     // remove()s every entry of /var/run, which keeps a directory that is not empty: on a phone the socket file left
     // by the previous boot keeps lockdown/. Seed that state (an empty stale localcomm, which launchctl unlinks before
     // bind); without it the check-in has no socket, lockdownd exits 1 and SpringBoard waits for it forever.
-    if (profile::os().version[0] == '1') {
+    if (profile::os().version[0] == '1' && profile::os().version[1] == '.') {
         mkdir((overlay + "/private").c_str(), 0755);
         mkdir((overlay + "/private/var").c_str(), 0755);
         mkdir((overlay + "/private/var/run").c_str(), 0775);
@@ -855,6 +936,7 @@ void seed_overlay(const std::string& root, const std::string& overlay) {
     seed_assistant(overlay);
     seed_truststore(overlay);
     seed_activation_identity(overlay);
+    seed_ios13(overlay);
 }
 
 }  // namespace kern

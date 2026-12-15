@@ -3,7 +3,9 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <vector>
 
 #include "gfx.h"
 
@@ -14,6 +16,122 @@ static inline void surfaceWritten() { if (gles_ios_surface_written) gles_ios_sur
 
 namespace gfx {
 namespace {
+
+// ---- OSSerializeBinary (0x000000d3) -> OSSerialize XML (iOS 10+ / iOS 13 IOSurfaceClient) -------
+std::string osBinOrXml(const uint8_t* p, size_t n) {
+    if (!p || !n) return {};
+    if (n < 4 || !(p[0] == 0xd3 && p[1] == 0 && p[2] == 0 && p[3] == 0))
+        return std::string((const char*)p, strnlen((const char*)p, n));
+    size_t pos = 4;
+    std::vector<std::string> objs;
+    auto esc = [](const std::string& s) {
+        std::string r;
+        r.reserve(s.size());
+        for (char c : s) {
+            if (c == '&') r += "&amp;";
+            else if (c == '<') r += "&lt;";
+            else if (c == '>') r += "&gt;";
+            else r.push_back(c);
+        }
+        return r;
+    };
+    std::function<std::string(bool&, bool)> rd = [&](bool& end_col, bool as_key) -> std::string {
+        end_col = false;
+        if (pos + 4 > n) return {};
+        uint32_t tag = 0;
+        memcpy(&tag, p + pos, 4);
+        pos += 4;
+        end_col = (tag & 0x80000000u) != 0;
+        uint32_t type = (tag >> 24) & 0x1fu;
+        uint32_t len = tag & 0x00ffffffu;
+        switch (type) {
+            case 1: {  // kOSSerializeDictionary
+                size_t idx = objs.size();
+                objs.push_back({});
+                std::string s = "<dict>";
+                if (len > 0) {
+                    while (pos + 4 <= n) {
+                        bool ek = false, ev = false;
+                        std::string k = rd(ek, true);
+                        if (k.empty()) break;
+                        std::string v = rd(ev, false);
+                        s += "<key>" + esc(k) + "</key>" + v;
+                        if (ev) break;
+                    }
+                }
+                s += "</dict>";
+                objs[idx] = s;
+                return s;
+            }
+            case 2:
+            case 3: {  // kOSSerializeArray / kOSSerializeSet
+                size_t idx = objs.size();
+                objs.push_back({});
+                std::string s = "<array>";
+                if (len > 0) {
+                    while (pos + 4 <= n) {
+                        bool ee = false;
+                        std::string el = rd(ee, false);
+                        if (el.empty()) break;
+                        s += el;
+                        if (ee) break;
+                    }
+                }
+                s += "</array>";
+                objs[idx] = s;
+                return s;
+            }
+            case 4: {  // kOSSerializeNumber (64-bit value follows)
+                if (pos + 8 > n) return {};
+                uint64_t num = 0;
+                memcpy(&num, p + pos, 8);
+                pos += 8;
+                char buf[64];
+                snprintf(buf, sizeof buf, "<integer size=\"%u\">0x%llx</integer>", len ? len : 64u,
+                         (unsigned long long)num);
+                std::string s(buf);
+                objs.push_back(s);
+                return s;
+            }
+            case 8:
+            case 9: {  // kOSSerializeSymbol / kOSSerializeString
+                if (pos + len > n) return {};
+                size_t slen = len;
+                if (type == 8 && slen && p[pos + slen - 1] == 0) slen--;
+                std::string raw((const char*)(p + pos), slen);
+                pos += (len + 3u) & ~3u;
+                std::string s = as_key ? raw : ("<string>" + esc(raw) + "</string>");
+                objs.push_back(as_key ? ("<string>" + esc(raw) + "</string>") : s);
+                return s;
+            }
+            case 10: {  // kOSSerializeData
+                if (pos + len > n) return {};
+                pos += (len + 3u) & ~3u;
+                std::string s = "<data></data>";
+                objs.push_back(s);
+                return s;
+            }
+            case 11: {  // kOSSerializeBoolean
+                std::string s = len ? "<true/>" : "<false/>";
+                objs.push_back(s);
+                return s;
+            }
+            case 12: {  // kOSSerializeObject (back-reference)
+                if (len >= objs.size()) return {};
+                if (as_key) {
+                    const std::string& o = objs[len];
+                    if (o.size() >= 17 && o.compare(0, 8, "<string>") == 0)
+                        return o.substr(8, o.size() - 17);
+                }
+                return objs[len];
+            }
+            default:
+                return {};
+        }
+    };
+    bool dummy = false;
+    return rd(dummy, false);
+}
 
 // ---- minimal IOCFSerialize XML reader: top-level <dict> -> key -> raw value XML -------------------
 // Values are kept as their raw element text; ints are parsed on demand. Nested dicts/arrays are
@@ -95,7 +213,12 @@ bool xmlTrue(const std::map<std::string, std::string>& d, const char* k) {
 
 uint16_t bpeForFormat(uint32_t f) {
     switch (f) {
+        case 0x52476641:  // 'RGfA' (RGBA32Float)
+            return 16;
+        case 0x52476841: case 0x42473136: case 0x72676261:  // 'RGhA' (RGBA16Float), 16-bit RGBA
+            return 8;
         case 0x4c353635: case 0x53353635: case 0x35363553: case 0x4c353535: case 0x35353531:  // 565/555 family
+        case 0x4c303068: case 0x4c303136: case 0x32433038:  // 'L00h' (R16Float), 'L016', '2C08' (RG8)
             return 2;
         case 0x4c303038: case 0x00000008: return 1;
         default: return 4;
@@ -120,7 +243,15 @@ struct CoreSurfaceClient : UserClient {
         if (!retained) return;
         std::lock_guard<std::mutex> lk(g->mu);
         auto s = g->find(boundId);
-        if (s && s->id != 1 && --s->refs == 0) g->surfaces.erase(s->id);
+        if (s && s->id != 1 && --s->refs == 0) {
+            if (s->hasHost() && s->hostSize) {
+                for (auto& kv : s->maps)
+                    if (kv.first && kv.first->unmap_shared && kv.second)
+                        kv.first->unmap_shared(kv.second, s->hostSize);
+                s->maps.clear();
+            }
+            g->surfaces.erase(s->id);
+        }
     }
     void hostGone(UserClientHost* h) override { g->dropHost(h); }
 
@@ -131,6 +262,13 @@ struct CoreSurfaceClient : UserClient {
         if (!g->ensureMapped(s, h)) return kIOReturnNoMemory;
         // iOS 3 passes 0x4b8 (no tile-mode byte at +0x4b8); iOS 4 passes kInfoSize.
         if (!structOut || !structOutSize || *structOutSize < kInfoSizeV3) return kIOReturnBadArgument;
+        if (*structOutSize >= kInfoSize13) {
+            uint8_t info13[kInfoSize13];
+            g->fillInfo13(s, h, info13);
+            memcpy(structOut, info13, kInfoSize13);
+            *structOutSize = kInfoSize13;
+            return kIOReturnSuccess;
+        }
         uint8_t info[kInfoSize];
         g->fillInfo(s, h, info);
         size_t n = std::min(*structOutSize, (size_t)kInfoSize);
@@ -289,7 +427,15 @@ struct CoreSurfaceClient : UserClient {
                 std::lock_guard<std::mutex> lk(g->mu);
                 auto s = g->find((uint32_t)sIn[0]);
                 if (!s) return kIOReturnNotFound;
-                if (s->id != 1 && --s->refs == 0) g->surfaces.erase(s->id);
+                if (s->id != 1 && --s->refs == 0) {
+                    if (s->hasHost() && s->hostSize) {
+                        for (auto& kv : s->maps)
+                            if (kv.first && kv.first->unmap_shared && kv.second)
+                                kv.first->unmap_shared(kv.second, s->hostSize);
+                        s->maps.clear();
+                    }
+                    g->surfaces.erase(s->id);
+                }
                 return kIOReturnSuccess;
             }
             case 4: {  // lookup(id): the client then locks it for the geometry
@@ -377,14 +523,22 @@ struct CoreSurfaceClient : UserClient {
                 }
                 if (!stIn || !stInSize) return kIOReturnBadArgument;
                 if (stOutSize) *stOutSize = outCap;
-                return create(std::string((const char*)stIn, strnlen((const char*)stIn, stInSize)), stOut, stOutSize);
+                return create(osBinOrXml((const uint8_t*)stIn, stInSize), stOut, stOutSize);
             }
             case 1: {  // release(id)
                 if (nIn < 1) return kIOReturnBadArgument;
                 std::lock_guard<std::mutex> lk(g->mu);
                 auto s = g->find((uint32_t)sIn[0]);
                 if (!s) return kIOReturnNotFound;
-                if (s->id != 1 && --s->refs == 0) g->surfaces.erase(s->id);
+                if (s->id != 1 && --s->refs == 0) {
+                    if (s->hasHost() && s->hostSize) {
+                        for (auto& kv : s->maps)
+                            if (kv.first && kv.first->unmap_shared && kv.second)
+                                kv.first->unmap_shared(kv.second, s->hostSize);
+                        s->maps.clear();
+                    }
+                    g->surfaces.erase(s->id);
+                }
                 return kIOReturnSuccess;
             }
             case 2: case 4: {  // lock / lockPlane {id, options, x}
@@ -451,8 +605,79 @@ struct CoreSurfaceClient : UserClient {
                 if (r) g->surfaces.erase(s->id);
                 return r;
             }
-            case 7: case 10: case 14: case 15: case 21:  // YCbCr set/get, bind accel, remove notify: accepted
+            case 7: case 21: case 23: case 27:  // YCbCr, bind accel, notify, bulk attachments: accepted
                 return kIOReturnSuccess;
+            case 14: case 15: {  // iOS 13 IOSurfaceClientIncrementUseCount / DecrementUseCount
+                if (nIn < 1) return kIOReturnBadArgument;
+                std::lock_guard<std::mutex> lk(g->mu);
+                auto s = g->find((uint32_t)sIn[0]);
+                if (!s) return kIOReturnNotFound;
+                if (sel == 14) s->useCount++;
+                else if (s->useCount) s->useCount--;
+                g->writeState(*s);
+                return kIOReturnSuccess;
+            }
+            case 9: {  // iOS 13 IOSurfaceRootUserClient::s_set_value: {u32 id, u32 pad} + XML/OSSerializeBinary -> {u32 seed}
+                if (stInSize < 9) return kIOReturnBadArgument;
+                std::string x = osBinOrXml(in + 8, stInSize - 8);
+                uint32_t seed = 0;
+                {
+                    std::lock_guard<std::mutex> lk(g->mu);
+                    auto s = g->find(get32(in));
+                    if (!s) return kIOReturnNotFound;
+                    size_t a = x.find("<array");
+                    if (a != std::string::npos) {
+                        size_t p = x.find('>', a) + 1;
+                        std::vector<std::string> items;
+                        while (p < x.size()) {
+                            size_t lt = x.find('<', p);
+                            if (lt == std::string::npos || x.compare(lt, 8, "</array>") == 0) break;
+                            size_t e = skipElement(x, lt);
+                            items.push_back(x.substr(lt, e - lt));
+                            p = e;
+                        }
+                        auto keyOf = [](const std::string& el) {
+                            size_t b = el.find('>');
+                            size_t e = el.rfind("</string>");
+                            return (b == std::string::npos || e == std::string::npos) ? std::string() : el.substr(b + 1, e - b - 1);
+                        };
+                        if (items.size() >= 2) s->values[keyOf(items[1])] = items[0];
+                        else if (items.size() == 1) for (auto& kv : parseDict(items[0])) s->values[kv.first] = kv.second;
+                    }
+                    seed = ++s->seed;
+                    g->writeState(*s);
+                }
+                if (stOut && outCap >= 4) { memcpy(stOut, &seed, 4); *stOutSize = 4; }
+                return kIOReturnSuccess;
+            }
+            case 10: {  // iOS 6/8 no-op OR iOS 13 IOSurfaceRootUserClient::s_get_value: {u32 id, u32 pad} [+ key + NUL] -> {u32 seed, u32 0} + XML + NUL
+                if (stInSize < 8) return kIOReturnSuccess;   // iOS 6/8 YCbCr/accel no-op
+                std::string key = (stInSize > 8) ? std::string((const char*)in + 8, strnlen((const char*)in + 8, stInSize - 8)) : std::string();
+                std::string out;
+                uint32_t hdr[2] = {0, 0};
+                {
+                    std::lock_guard<std::mutex> lk(g->mu);
+                    auto s = g->find(get32(in));
+                    if (!s) return kIOReturnNotFound;
+                    hdr[0] = s->seed;
+                    if (key.empty()) {
+                        out = "<dict>";
+                        for (auto& kv : s->values) out += "<key>" + kv.first + "</key>" + kv.second;
+                        out += "</dict>";
+                        if (s->values.empty()) out = "<dict ID=\"0\"></dict>";
+                    } else {
+                        auto it = s->values.find(key);
+                        if (it == s->values.end()) return kIOReturnNotFound;
+                        out = it->second;
+                    }
+                }
+                size_t need = 8 + out.size() + 1;
+                if (!stOut || outCap < need) return kIOReturnNoSpace;
+                memcpy(stOut, hdr, 8);
+                memcpy((uint8_t*)stOut + 8, out.c_str(), out.size() + 1);
+                *stOutSize = need;
+                return kIOReturnSuccess;
+            }
             case 24: {  // IOSurfaceClientSetTiled {id, tiled} (iOS 6): accepted, the surface stays linear (we never tile)
                 if (nIn < 2) return kIOReturnBadArgument;
                 std::lock_guard<std::mutex> lk(g->mu);
@@ -466,9 +691,19 @@ struct CoreSurfaceClient : UserClient {
                 if (sOut && nOut) { sOut[0] = s->tiled ? 1 : 0; *nOut = 1; }
                 return kIOReturnSuccess;
             }
-            case 11: case 13: {  // setValue / removeValue {id} + XML array
+            case 11: case 13: {  // setValue / removeValue {id} + XML/binary array (or iOS 13 get_limits on sel 13 with stInSize==0)
+                if (sel == 13 && stInSize == 0 && outCap >= 20) {
+                    // iOS 13 IOSurfaceRootUserClient::s_get_limits (24 bytes):
+                    // [0..1] = alignment - 1 (31 -> 32-byte alignment), [2..4] = max BPR/W/H,
+                    // u16 at +0x16 (hi16 of lim[5]) = struct version (must be 1 or _iosConnectInitalize closes connect!).
+                    const uint32_t lim[6] = {31, 31, 0x7fffffff, 0x7fffffff, 0x7fffffff, (1u << 16)};
+                    size_t n = std::min(outCap, sizeof lim);
+                    if (stOut) memcpy(stOut, lim, n);
+                    *stOutSize = n;
+                    return kIOReturnSuccess;
+                }
                 if (stInSize < 5) return kIOReturnBadArgument;
-                std::string x((const char*)in + 4, strnlen((const char*)in + 4, stInSize - 4));
+                std::string x = osBinOrXml(in + 4, stInSize - 4);
                 std::lock_guard<std::mutex> lk(g->mu);
                 auto s = g->find(get32(in));
                 if (!s) return kIOReturnNotFound;
@@ -538,6 +773,52 @@ struct CoreSurfaceClient : UserClient {
                 if (sel == 17) s->useCount++;
                 else if (s->useCount) s->useCount--;
                 g->writeState(*s);
+                return kIOReturnSuccess;
+            }
+            case 32: {  // IOSurfaceGetGraphicsCommPageAddress (iOS 13): not needed
+                return kIOReturnUnsupported;
+            }
+            case 34: {  // IOSurfaceClientLookupFromMachPort(port_name) -> 3536-byte IOSurfaceClient info (iOS 13)
+                if (nIn < 1) return kIOReturnBadArgument;
+                UserClientHost* h = caller ? caller : host;
+                uint32_t sid = (h && h->lookup_tag_port_held) ? h->lookup_tag_port_held((uint32_t)sIn[0]) : 0;
+                if (!sid) return kIOReturnNotFound;
+                std::lock_guard<std::mutex> lk(g->mu);
+                auto s = g->find(sid);
+                if (!s) return kIOReturnNotFound;
+                s->refs++;
+                if (stOutSize) *stOutSize = outCap;
+                return infoOut(*s, stOut, stOutSize);
+            }
+            case 35: {  // IOSurfaceClientCreateMachPort(surface_id) -> mach_port_name (iOS 13)
+                if (nIn < 1) return kIOReturnBadArgument;
+                uint32_t sid = (uint32_t)sIn[0];
+                {
+                    std::lock_guard<std::mutex> lk(g->mu);
+                    auto s = g->find(sid);
+                    if (!s) return kIOReturnNotFound;
+                    s->refs++;  // Mach port retains the surface until destroyed (creator may release before receiver looks up)
+                }
+                std::weak_ptr<Gfx> wg = g;
+                std::shared_ptr<void> hold(reinterpret_cast<void*>(1), [wg, sid](void*) {
+                    auto gg = wg.lock();
+                    if (!gg) return;
+                    std::lock_guard<std::mutex> lk(gg->mu);
+                    auto s = gg->find(sid);
+                    if (s && s->id != 1 && --s->refs == 0) {
+                        if (s->hasHost() && s->hostSize) {
+                            for (auto& kv : s->maps)
+                                if (kv.first && kv.first->unmap_shared && kv.second)
+                                    kv.first->unmap_shared(kv.second, s->hostSize);
+                            s->maps.clear();
+                        }
+                        gg->surfaces.erase(s->id);
+                    }
+                });
+                UserClientHost* h = caller ? caller : host;
+                uint32_t port = (h && h->make_tag_port_held) ? h->make_tag_port_held(sid, std::move(hold)) : 0;
+                if (!port) return kIOReturnNoMemory;
+                if (sOut && nOut) { sOut[0] = port; *nOut = 1; }
                 return kIOReturnSuccess;
             }
             default:

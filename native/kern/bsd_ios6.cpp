@@ -161,7 +161,8 @@ Ret sys_guarded_close(Kernel& k, const uint32_t* a) {
 // csops_audittoken(pid, ops, addr, size, audittoken*) = csops.
 // csops_audittoken(pid, ops, useraddr, usersize, audittoken*): only PIDPATH (4) and ENTITLEMENTS_BLOB (7), token required.
 Ret sys_csops_audittoken(Kernel& k, const uint32_t* a) {
-    if (!a[4] || (a[1] != 4 && a[1] != 7)) return Ret::fail(EINVAL);
+    if (!a[4]) return Ret::fail(EINVAL);
+    if (atoi(profile::os().version) < 13 && a[1] != 4 && a[1] != 7) return Ret::fail(EINVAL);
     return g_csops(k, a);
 }
 
@@ -216,7 +217,7 @@ Ret sys_mac_syscall_log(Kernel& k, const uint32_t* a) {
     bool ok = false;
     if (pol == "Sandbox") {
         switch (a[1]) {
-        case 0: case 1: ok = true; break;
+        case 0: case 1: case 22: ok = true; break;
         case 2: {
             uint32_t res = k.mem().r32(a[2]);
             uint32_t z[2] = {0, 0};
@@ -236,8 +237,24 @@ Ret sys_mac_syscall_log(Kernel& k, const uint32_t* a) {
         case 6: case 7: case 8: ok = true; break;
         default: break;
         }
+    } else if (pol == "AMFI") {
+        // Call 90 (AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF): { u64 input_flags; u64 out_flags_ptr; }
+        // iOS 13 dyld calls this at startup and aborts on ENOSYS.
+        if (a[1] == 90 && a[2]) {
+            uint64_t out_ptr = 0;
+            if (k.mem().read(a[2] + 8, &out_ptr, 8) && out_ptr) {
+                uint64_t flags = 0x7f;   // allow @path, env vars, custom cache, fallback, print, insert, interpose
+                ok = k.mem().write((uint32_t)out_ptr, &flags, 8);
+            }
+        }
     }
-    if (a[1] != 2 && n++ < 60) fprintf(stderr, "[bsd] [%d] __mac_syscall(\"%s\", %u, 0x%x) -> %s\n", k.task().pid, pol.c_str(), a[1], a[2], ok ? "ok" : "ENOSYS");
+    if (!ok || (a[1] != 2 && n++ < 30)) {
+        static std::mutex mlog_mu;
+        static std::map<std::pair<std::string, uint32_t>, int> seen;
+        std::lock_guard<std::mutex> g(mlog_mu);
+        int& cnt = seen[{pol, a[1]}];
+        if (cnt++ < 5) fprintf(stderr, "[bsd] [%d %s] __mac_syscall(\"%s\", %u, 0x%x) -> %s\n", k.task().pid, k.task().exe.c_str(), pol.c_str(), a[1], a[2], ok ? "ok" : "ENOSYS");
+    }
     return ok ? Ret::ok(0) : Ret::fail(78);
 }
 // fsctl: no filesystem controls here.

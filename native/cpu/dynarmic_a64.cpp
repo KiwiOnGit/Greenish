@@ -366,6 +366,11 @@ public:
             in_run_ = true;
             return;
         }
+        if (imm == kSvcMetal) {   // native Metal bridge (GreenishMetal.bundle): x0 = GMetalCall VA
+            if (GuestServiceFn fn = metal_service()) fn(mem_, (uint32_t)xreg(0));
+            in_run_ = true;
+            return;
+        }
         if (on_svc) on_svc(imm);
         in_run_ = true;
     }

@@ -622,13 +622,13 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
         int r = hostio::fcntl(f->fd, cmd, (int)a[2]);
         return r < 0 ? Ret::fail(errno) : Ret::ok(r);
     }
-    case gabi::F_GETLK_: case 66 /* F_GETLKPID (CONFIG_EMBEDDED: same as F_GETLK) */:
+    case gabi::F_GETLK_: case 66 /* F_GETLKPID (CONFIG_EMBEDDED: same as F_GETLK) */: case 92 /* F_OFD_GETLK */:
         return do_getlk(k, *f, a[2]);
-    case gabi::F_SETLK_: return do_setlk(k, *f, a[2], 0);
-    case gabi::F_SETLKW_: return do_setlk(k, *f, a[2], -1);
-    case 10: {   // F_SETLKWTIMEOUT (xnu-2423, iOS 7 SQLite): struct flocktimeout { flock; timespec (32-bit) }
+    case gabi::F_SETLK_: case 90 /* F_OFD_SETLK */: return do_setlk(k, *f, a[2], 0);
+    case gabi::F_SETLKW_: case 91 /* F_OFD_SETLKW */: return do_setlk(k, *f, a[2], -1);
+    case 10: case 93 /* F_OFD_SETLKWTIMEOUT */: {   // F_SETLKWTIMEOUT (xnu-2423, iOS 7+ SQLite)
         int32_t ts[2] = {};
-        if (!k.mem().read(a[2] + sizeof(gflock), ts, sizeof ts)) return Ret::fail(EFAULT);
+        if (!abi64::read_tvs(k.mem(), a[2] + sizeof(gflock), ts, 1)) return Ret::fail(EFAULT);
         if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return Ret::fail(EINVAL);
         int64_t ms = (int64_t)ts[0] * 1000 + ts[1] / 1000000;
         return do_setlk(k, *f, a[2], ms > 0 ? ms : 0);
@@ -692,7 +692,18 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
         return k.mem().write(a[2], &l2p, sizeof l2p) ? Ret::ok(0) : Ret::fail(EFAULT);
     }
     case F_NOCACHE: case F_RDAHEAD: case F_FULLFSYNC: case 61 /* F_ADDFILESIGS */: case 59 /* F_ADDSIGS */:
+    case 85 /* F_BARRIERFSYNC */: case 95: case 98 /* F_CHECK_LV */: case 99 /* F_PUNCHHOLE */:
+    case 100 /* F_TRIM_ACTIVE_FILE */: case 101 /* F_SPECULATIVE_READ */:
         return Ret::ok(0);
+    case 97 /* F_ADDFILESIGS_RETURN */: {
+        // dyld checks fs_file_start on return to confirm the code signature covers the whole file.
+        struct stat st{};
+        if (a[2] && hostio::fstat(f->fd, &st) == 0) {
+            int64_t end = (int64_t)st.st_size;
+            k.mem().write(a[2], &end, 8);
+        }
+        return Ret::ok(0);
+    }
     // F_RDADVISE (44), F_NODIRECT (62; SpringBoard's CPBitmap cache reader gives up on EINVAL and its
     // folder linen image list stays empty): hints, accepted.
     case 44: case 62:
@@ -721,7 +732,7 @@ Ret sys_fcntl(Kernel& k, const uint32_t* a) {
         auto it = prot_class.find({st.st_dev, st.st_ino});
         return Ret::ok(it == prot_class.end() ? 4 : it->second);
     }
-    case gabi::F_GETPATH_: {
+    case gabi::F_GETPATH_: case 102 /* F_GETPATH_NOFIRMLINK */: {
         std::string s = f->gpath;
         if (s.empty()) {
             char p[MAXPATHLEN];
@@ -1447,8 +1458,9 @@ struct AttrPacker {
     }
 };
 // Packs one object's attributes (u32 length, fixed part, variable part; length left 0) into `out`.
-static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath, const uint32_t* al, std::vector<uint8_t>& out) {
-    uint32_t cmn = al[1], vol = al[2], dir = al[3], file = al[4];
+static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath, const uint32_t* al, std::vector<uint8_t>& out, uint32_t opts = 0) {
+    uint32_t cmn = al[1], vol = al[2], dir = al[3], file = al[4], fork = al[5];
+    uint32_t ext_ret = (opts & 0x20) ? (fork & 0x20) : 0;   // FSOPT_ATTR_CMN_EXTENDED -> ATTR_CMNEXT_RELPATH
     bool isdir = S_ISDIR(s.st_mode);
     if (isdir) file = 0; else dir = 0;   // xnu: file attrs only for files, dir attrs only for dirs
     if (vol && !(vol & 0x80000000)) return Ret::fail(EINVAL);   // ATTR_VOL_INFO required
@@ -1462,7 +1474,11 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
         has_ga = h.rfind(k.vfs.overlay + "/", 0) == 0 && attr_read(h, -1, ga);
     }
     std::string name = gpath == "/" || gpath.empty() ? "/" : gpath.substr(gpath.find_last_of('/') + 1);
-    if (cmn & 0x80000000) { uint32_t r[5] = {cmn & 0x7fffffff, vol, dir, file, 0}; p.put(r, 20); }   // ATTR_CMN_RETURNED_ATTRS
+    constexpr uint32_t kCmnSupported = 0x7fffffffu;
+    constexpr uint32_t kVolSupported = 0xc003ffffu;
+    constexpr uint32_t kDirSupported = 0x7u;
+    constexpr uint32_t kFileSupported = 0x7fffu;
+    if (cmn & 0x80000000) { uint32_t r[5] = {cmn & kCmnSupported, vol & kVolSupported, dir & kDirSupported, file & kFileSupported, ext_ret}; p.put(r, 20); }   // ATTR_CMN_RETURNED_ATTRS
     if (cmn & 0x20000000) p.u32(0);                                  // ERROR (right after RETURNED_ATTRS)
     if (cmn & 0x1) p.ref(name);                                      // NAME
     if (cmn & 0x2) p.u32((uint32_t)s.st_dev);                        // DEVID
@@ -1492,6 +1508,8 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     if (cmn & 0x10000) p.u32(has_ga ? ga.gid : s.st_uid == getuid() ? 0 : s.st_gid);   // GRPID
     if (cmn & 0x20000) p.u32(has_ga ? (s.st_mode & ~07777u) | (ga.mode & 07777) : s.st_mode);   // ACCESSMASK
     if (cmn & 0x40000) p.u32(0);                                     // FLAGS
+    if (cmn & 0x80000) p.u32(0);                                     // GEN_COUNT
+    if (cmn & 0x100000) p.u32(0);                                    // DOCUMENT_ID
     if (cmn & 0x200000) p.u32(7);                                    // USERACCESS (rwx)
     if (cmn & 0x400000) p.ref("");                                   // EXTENDED_SECURITY
     if (cmn & 0x800000) p.zero(16);                                  // UUID
@@ -1507,6 +1525,7 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
     // reader took garbage and mobileassetd/passd faulted in strlen).
     if (cmn & 0x8000000) p.ref(k.vfs.normalize(gpath, k.task().cwd));
     if (cmn & 0x10000000) p.ts(s.st_birthtimespec);                  // ADDEDTIME
+    if (cmn & 0x40000000) p.u32(4);                                  // DATA_PROTECT_FLAGS (NSFileProtectionNone)
     if (vol) {
         struct statfs f{};
         fake_root_statfs(k, f);
@@ -1552,6 +1571,11 @@ static Ret build_attrs(Kernel& k, const struct stat& s, const std::string& gpath
         if (file & 0x2000) p.u64(0);                                 // RSRCALLOCSIZE
         if (file & 0x4000) p.zero(64);                               // RSRCEXTENTS
     }
+    if (ext_ret & 0x20) {                                             // ATTR_CMNEXT_RELPATH
+        std::string rel = k.vfs.normalize(gpath, k.task().cwd);
+        if (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
+        p.ref(rel);
+    }
     // Assemble: u32 length, fixed part, variable part.
     size_t fixed_end = 4 + p.fixed.size();
     for (auto& [fo, vo] : p.refs) {
@@ -1569,7 +1593,7 @@ Ret do_getattrlist(Kernel& k, const struct stat& s, const std::string& gpath, ui
     if (!k.mem().read(alp, al, sizeof al)) return Ret::fail(EFAULT);
     if ((al[0] & 0xffff) != 5) return Ret::fail(EINVAL);   // ATTR_BIT_MAP_COUNT
     std::vector<uint8_t> out;
-    if (Ret r = build_attrs(k, s, gpath, al, out); r.err) return r;
+    if (Ret r = build_attrs(k, s, gpath, al, out, opts); r.err) return r;
     uint32_t full = (uint32_t)out.size();
     uint32_t n = std::min<uint32_t>(full, size);
     uint32_t len = (opts & 0x4) ? full : n;   // FSOPT_REPORT_FULLSIZE

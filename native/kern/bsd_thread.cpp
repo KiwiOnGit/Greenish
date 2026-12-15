@@ -46,7 +46,8 @@ Ret sys_bsdthread_register(Kernel& k, const uint32_t* a) {
         t.wq_fineprio = true;
         if (k.trace) fprintf(stderr, "[thr] bsdthread_register(threadstart 0x%x, wqthread 0x%x, pthsize %u) iOS 8\n", a[0], a[1], a[2]);
         // DISPATCHFUNC | FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | QOS_DEFAULT (PTHREAD_FEATURE_SUPPORTED)
-        return Ret::ok(0x4000001f);
+        // iOS 13 libdispatch also uses PTHREAD_FEATURE_KEVENT_WORKQ (0x40) | PTHREAD_FEATURE_WORKLOOP (0x80).
+        return Ret::ok(atoi(profile::os().version) >= 13 ? 0x400000dfu : 0x4000001fu);
     }
     t.targconc = a[4];
     t.dispatchqueue_offset = a[5];
@@ -96,16 +97,24 @@ Ret sys_bsdthread_create(Kernel& k, const uint32_t* a) {
         }
     } first_run_wait{fr};
     std::lock_guard<std::mutex> g(k.ipc.mu);
-    Thread* nt = k.create_thread(t, true, [=](cpu::Cpu& c) {
+    mem::GuestMem* tmem = t.mem;
+    Thread* nt = k.create_thread(t, true, [&k, fr, tmem, th_pthread, th_stack, kport, func, arg, arg64, stacksize, flags, entry](cpu::Cpu& c) {
+        { std::lock_guard<std::mutex> lk(k.ipc.mu); }
         if (fr) yield::t_first_run = fr;   // runs on the new host thread
         if (c.is64()) {   // A64 thread_start(pthread, kport, func, arg, stacksize, flags) (kern/abi64.h)
+            const bool ios13 = atoi(profile::os().version) >= 13;
+            if (ios13) {
+                c.set_tls(th_pthread + 0xe0);
+                uint64_t kp = *kport;
+                tmem->write(th_pthread + 0xf8, &kp, 8);   // tsd[3] = mach thread port
+            }
             c.set_xreg(0, abi64::va(th_pthread));
             c.set_xreg(1, *kport);
             c.set_xreg(2, abi64::va_or_null(func));
             c.set_xreg(3, arg64);
             c.set_xreg(4, stacksize);
-            c.set_xreg(5, flags);
-            c.set_xreg(31, abi64::va(th_stack));
+            c.set_xreg(5, flags | (ios13 ? 0x10000000u : 0u));   // PTHREAD_START_TSD_BASE_SET
+            c.set_xreg(31, abi64::va((flags & kStartCustom) ? th_stack : (th_stack - 0x40)));
             c.set_xreg(32, abi64::va(entry));
             return;
         }

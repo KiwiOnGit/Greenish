@@ -30,6 +30,10 @@ void set_guest_service(GuestServiceFn fn);
 GuestServiceFn guest_service();
 // arm64 guests trap with `svc #kSvcGuestService` instead (x0 = call struct VA, low 32 bits = window offset).
 constexpr uint32_t kSvcGuestService = 0x4751;
+// arm64 native Metal bridge (`svc #kSvcMetal`, x0 = call struct VA, low 32 bits = window offset).
+void set_metal_service(GuestServiceFn fn);
+GuestServiceFn metal_service();
+constexpr uint32_t kSvcMetal = 0x4d54;
 // JIT code pool still full: kill one guest app to free code memory (the kernel picks it). suspended_only: only an
 // app the guest has suspended (a background app, as jetsam would pick first); tried after a short wait. Without it
 // (after 30 s) any installed app, the front one included. Returns false when there is nothing to kill; with
